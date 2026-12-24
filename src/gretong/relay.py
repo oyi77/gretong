@@ -23,27 +23,61 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hmac
 import json
+import logging
+import logging.handlers
 import os
 import queue
+import sqlite3
 import sys
 import threading
 import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from . import __version__
 from .config import Config
 from .iii import IiiCatalog, IiiConfig, IiiEngine, IiiError, IiiRuntime
+from .paths import ensure_home, logs_dir
 from .prompts import apply_to_messages
 
 MAX_BODY = 32 * 1024 * 1024
+_FILE_LOGGER: logging.Logger | None = None
 
 
 def log(message: str) -> None:
     sys.stdout.write(f"[{time.strftime('%H:%M:%S')}] {message}\n")
     sys.stdout.flush()
+    if _FILE_LOGGER is not None:
+        try:
+            _FILE_LOGGER.info("[%s] %s", time.strftime("%Y-%m-%d %H:%M:%S"), message)
+        except Exception:
+            pass
+
+
+def setup_file_logging() -> None:
+    """Tee relay logs into a rotating ``logs/relay.log`` file."""
+    global _FILE_LOGGER
+    if _FILE_LOGGER is not None:
+        return
+    try:
+        ensure_home()
+        logs_dir().mkdir(parents=True, exist_ok=True)
+        logger = logging.getLogger("gretong.relay")
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        handler = logging.handlers.RotatingFileHandler(
+            logs_dir() / "relay.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8"
+        )
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        logger.addHandler(handler)
+        _FILE_LOGGER = logger
+    except Exception:
+        _FILE_LOGGER = None
 
 
 def _compact(payload: Any) -> bytes:
@@ -64,7 +98,15 @@ def prepare_payload(body: dict[str, Any]) -> dict[str, Any]:
         pass
     if not messages:
         messages = [{"role": "user", "content": ""}]
-    return {"messages": messages}
+    out: dict[str, Any] = {"messages": messages}
+    # Forward function-calling and soft generation options to the engine.
+    for key in (
+        "tools", "tool_choice", "max_tokens", "max_completion_tokens",
+        "temperature", "top_p", "stop",
+    ):
+        if key in body and body[key] is not None:
+            out[key] = body[key]
+    return out
 
 
 def resolve_relay_model(
@@ -129,8 +171,12 @@ class RelayServer(ThreadingHTTPServer):
             target=self._run_loop, name="gretong-iii-loop", daemon=True
         )
         self._loop_ready = threading.Event()
+        self._stop_event = threading.Event()
+        self._monitor_thread: threading.Thread | None = None
+        self._last_sync_error = ""
         self.started_at = time.time()
         self._refresh_future: Any = None
+        self.last_monitor_at = 0.0
 
     # ----------------------------------------------------------- event loop
     def _run_loop(self) -> None:
@@ -160,8 +206,78 @@ class RelayServer(ThreadingHTTPServer):
             ).result(timeout=10)
         except Exception:
             pass
+        if self._monitor_thread is None or not self._monitor_thread.is_alive():
+            self._monitor_thread = threading.Thread(
+                target=self._monitor_loop, name="gretong-relay-monitor", daemon=True
+            )
+            self._monitor_thread.start()
+
+    def _monitor_loop(self) -> None:
+        """Periodic health logging and optional 9Router combo synchronisation."""
+        first = True
+        while not self._stop_event.is_set():
+            try:
+                cfg = IiiConfig.load()
+            except Exception:
+                cfg = IiiConfig()
+            if cfg.sync_nine_router:
+                try:
+                    self.maybe_sync_nine_router(cfg)
+                except Exception as exc:
+                    message = f"{exc.__class__.__name__}: {exc}"
+                    if message != self._last_sync_error:
+                        self._last_sync_error = message
+                        log(f"nine-router sync failed: {message[:200]}")
+            if not first:
+                try:
+                    health = self.submit(self.runtime.engine.health(), timeout=15.0)
+                    exits = ",".join(
+                        f"{e.get('url')}={'up' if e.get('up') else 'down'}"
+                        for e in health.get("exits", [])
+                    ) or "none"
+                    cat = health.get("models") or {}
+                    stats = health.get("stats") or {}
+                    log(
+                        f"monitor exits=[{exits}] models={cat.get('count')} "
+                        f"source={cat.get('source')} stale={cat.get('stale')} "
+                        f"active={stats.get('active')} requests={stats.get('requests')} "
+                        f"cooldowns={health.get('cooldowns')}"
+                    )
+                except Exception as exc:
+                    log(f"monitor error: {exc.__class__.__name__}: {exc}")
+            first = False
+            self.last_monitor_at = time.time()
+            interval = max(15.0, float(cfg.monitor_interval_s or 300.0))
+            if self._stop_event.wait(interval):
+                break
+
+    def maybe_sync_nine_router(self, cfg: IiiConfig) -> dict[str, Any] | None:
+        db = default_9router_db(cfg.nine_router_db)
+        if db is None:
+            return None
+        ids = self.runtime.catalog.ids()
+        if not ids:
+            return None
+        names = [f"{cfg.nine_router_prefix}/{mid}" for mid in ids]
+        if current_combo_models(db, cfg.nine_router_combo) == names:
+            self._last_sync_error = ""
+            return None
+        result = sync_nine_router_combo(
+            db, ids, combo_name=cfg.nine_router_combo,
+            prefix=cfg.nine_router_prefix, default_model=self.runtime.catalog.default_id() or "",
+        )
+        self._last_sync_error = ""
+        log(
+            f"nine-router combo {cfg.nine_router_combo!r} synced: "
+            f"{len(result.get('old') or [])} -> {len(result.get('new') or [])} models "
+            f"(backup {Path(str(result.get('backup'))).name})"
+        )
+        return result
 
     def stop_loop(self) -> None:
+        self._stop_event.set()
+        if self._monitor_thread is not None and self._monitor_thread.is_alive():
+            self._monitor_thread.join(timeout=1.5)
         try:
             asyncio.run_coroutine_threadsafe(
                 self.runtime.shutdown(), self.loop
@@ -221,12 +337,14 @@ class RelayHandler(BaseHTTPRequestHandler):
             pass
 
     # ------------------------------------------------------------- reply io
-    def _json(self, code: int, payload: Any) -> None:
+    def _json(self, code: int, payload: Any, headers: dict[str, str] | None = None) -> None:
         data = _compact(payload)
         try:
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
+            for key, value in (headers or {}).items():
+                self.send_header(key, value)
             self.end_headers()
             self.wfile.write(data)
             self.wfile.flush()
@@ -235,6 +353,27 @@ class RelayHandler(BaseHTTPRequestHandler):
 
     def _not_found(self) -> None:
         self._json(404, {"error": {"message": "not found", "type": "invalid_request_error"}})
+
+    def _authorized(self) -> bool:
+        cfg = self.server.runtime.catalog.config_loader()
+        token = (cfg.relay_token or "").strip()
+        if not token:
+            return True
+        raw = str(self.headers.get("Authorization") or "").strip()
+        supplied = raw[7:].strip() if raw.lower().startswith("bearer ") else ""
+        if not supplied:
+            supplied = str(self.headers.get("X-API-Key") or "").strip()
+        return bool(supplied) and hmac.compare_digest(supplied, token)
+
+    def _require_auth(self) -> bool:
+        if self._authorized():
+            return True
+        self._json(
+            401,
+            {"error": {"message": "missing or invalid relay API key", "type": "authentication_error", "code": "invalid_api_key"}},
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+        return False
 
     # ------------------------------------------------------------------ GET
     def do_OPTIONS(self) -> None:  # noqa: N802
@@ -256,6 +395,8 @@ class RelayHandler(BaseHTTPRequestHandler):
         self._not_found()
 
     def _models(self) -> None:
+        if not self._require_auth():
+            return
         srv = self.server
         srv.maybe_refresh()
         catalog = srv.runtime.catalog
@@ -284,6 +425,10 @@ class RelayHandler(BaseHTTPRequestHandler):
     def _health(self) -> None:
         srv = self.server
         try:
+            cfg = IiiConfig.load()
+        except Exception:
+            cfg = IiiConfig()
+        try:
             health = srv.submit(srv.runtime.engine.health(), timeout=12.0)
             exits = [{"url": e.get("url"), "up": bool(e.get("up"))} for e in health.get("exits", [])]
             payload = {
@@ -298,10 +443,17 @@ class RelayHandler(BaseHTTPRequestHandler):
                 "cooldowns": health.get("cooldowns", {}),
                 "direct_available": health.get("direct_available", True),
                 "max_parallel": health.get("max_parallel"),
+                "timeout_s": health.get("timeout_s"),
+                "auth": bool((cfg.relay_token or "").strip()),
+                "monitor": {
+                    "interval_s": cfg.monitor_interval_s,
+                    "last_check_at": srv.last_monitor_at,
+                    "sync_nine_router": cfg.sync_nine_router,
+                    "last_sync_error": srv._last_sync_error,
+                },
                 "uptime_s": round(time.time() - srv.started_at, 1),
             }
         except Exception as exc:
-            cfg = IiiConfig.load()
             payload = {
                 "ok": False,
                 "service": "gretong-iii-relay",
@@ -358,6 +510,8 @@ class RelayHandler(BaseHTTPRequestHandler):
         # transport, so accept any path ending in chat/completions.
         if not path.endswith("chat/completions"):
             self._not_found()
+            return
+        if not self._require_auth():
             return
         raw = self._read_body()
         if raw is None:
@@ -489,6 +643,169 @@ class RelayHandler(BaseHTTPRequestHandler):
         log(f"  ok model={model_id} stream=True took={round(time.time() - started, 2)}s bytes={sent}")
 
 
+# -------------------------------------------------------- 9Router DB sync
+def default_9router_db(configured: str = "") -> Path | None:
+    """Locate the 9Router sqlite database, including from a LocalSystem service."""
+    candidates: list[Path] = []
+    if configured:
+        candidates.append(Path(configured).expanduser())
+    env = os.environ.get("NINEROUTER_DB", "").strip()
+    if env:
+        candidates.append(Path(env).expanduser())
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        candidates.append(Path(appdata) / "9router" / "db" / "data.sqlite")
+    candidates.append(Path(r"C:\Users\USER\AppData\Roaming\9router\db\data.sqlite"))
+    candidates.append(Path.home() / ".9router" / "db" / "data.sqlite")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[0] if candidates else None
+
+
+def _utc_stamp() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+
+
+def current_combo_models(db_path: Path, combo_name: str = "iii") -> list[str] | None:
+    try:
+        con = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
+    except sqlite3.Error:
+        return None
+    try:
+        row = con.execute("SELECT models FROM combos WHERE name=?", (combo_name,)).fetchone()
+        if not row:
+            return None
+        data = json.loads(row[0])
+        return [str(x) for x in data] if isinstance(data, list) else None
+    except Exception:
+        return None
+    finally:
+        try:
+            con.close()
+        except Exception:
+            pass
+
+
+def sync_nine_router_combo(
+    db_path: Path,
+    model_ids: list[str],
+    combo_name: str = "iii",
+    prefix: str = "iii",
+    default_model: str = "",
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Rewrite the 9Router combo to ``prefix/<id>`` after backing up the DB.
+
+    Only the ``combos`` row and the matching provider connection's
+    ``defaultModel`` are touched, inside one transaction.  A full sqlite
+    backup is written next to the database before any change.
+    """
+    ids = [str(mid).strip() for mid in model_ids if str(mid).strip()]
+    if not ids:
+        raise ValueError("no model ids to sync")
+    db_path = Path(db_path)
+    if not db_path.is_file():
+        raise FileNotFoundError(f"9Router database not found: {db_path}")
+    names = [f"{prefix}/{mid}" for mid in ids]
+    now = _utc_stamp()
+    con = sqlite3.connect(str(db_path), timeout=15)
+    con.execute("PRAGMA busy_timeout=15000")
+    try:
+        row = con.execute("SELECT id, models FROM combos WHERE name=?", (combo_name,)).fetchone()
+        if not row:
+            raise ValueError(f"combo {combo_name!r} not found in {db_path}")
+        try:
+            old = json.loads(row[1])
+            old_list = [str(x) for x in old] if isinstance(old, list) else []
+        except Exception:
+            old_list = []
+        combo_changed = old_list != names
+        conn_updates: list[tuple[str, dict[str, Any]]] = []
+        if default_model:
+            rows = con.execute("SELECT id, data FROM providerConnections").fetchall()
+            for cid, raw in rows:
+                try:
+                    data = json.loads(raw)
+                except Exception:
+                    continue
+                if not isinstance(data, dict):
+                    continue
+                psd = data.get("providerSpecificData") if isinstance(data.get("providerSpecificData"), dict) else {}
+                if str(psd.get("prefix") or data.get("prefix") or "") != prefix:
+                    continue
+                if data.get("defaultModel") == default_model:
+                    continue
+                data["defaultModel"] = default_model
+                conn_updates.append((str(cid), data))
+        result: dict[str, Any] = {
+            "db": str(db_path),
+            "combo": combo_name,
+            "old": old_list,
+            "new": names,
+            "backup": "",
+            "connections_updated": len(conn_updates),
+            "changed": combo_changed or bool(conn_updates),
+        }
+        if dry_run or not result["changed"]:
+            return result
+        backup = Path(f"{db_path}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
+        suffix = 1
+        while backup.exists():
+            backup = Path(f"{db_path}.bak-{time.strftime('%Y%m%d-%H%M%S')}-{suffix}")
+            suffix += 1
+        bcon = sqlite3.connect(str(backup))
+        try:
+            con.backup(bcon)
+        finally:
+            bcon.close()
+        result["backup"] = str(backup)
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            if combo_changed:
+                con.execute(
+                    "UPDATE combos SET models=?, updatedAt=? WHERE id=?",
+                    (json.dumps(names, separators=(",", ":")), now, row[0]),
+                )
+            for cid, data in conn_updates:
+                con.execute(
+                    "UPDATE providerConnections SET data=?, updatedAt=? WHERE id=?",
+                    (json.dumps(data, separators=(",", ":")), now, cid),
+                )
+            con.commit()
+        except Exception:
+            con.rollback()
+            raise
+        return result
+    finally:
+        con.close()
+
+
+def fetch_relay_model_ids(url: str, timeout: float = 10.0, token: str = "") -> list[str]:
+    """Fetch model ids from a running relay's ``/v1/models`` endpoint."""
+    base = url.rstrip("/")
+    if not base.endswith("/v1/models"):
+        base = base + "/v1/models" if not base.endswith("/v1") else base + "/models"
+    headers = {"User-Agent": f"gretong/{__version__}", "Accept": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(base, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8", "replace"))
+    items = data.get("data") if isinstance(data, dict) else data
+    ids: list[str] = []
+    for item in items if isinstance(items, list) else []:
+        if isinstance(item, dict) and item.get("id"):
+            mid = str(item["id"])
+            for p in ("iii/", "opencode/", "oc/", "@grt/iii/"):
+                if mid.startswith(p):
+                    mid = mid[len(p):]
+                    break
+            if mid not in ids:
+                ids.append(mid)
+    return ids
+
+
 # ------------------------------------------------------------------- process
 def serve(
     host: str = "127.0.0.1",
@@ -497,14 +814,16 @@ def serve(
     *,
     announce: bool = True,
 ) -> int:
+    setup_file_logging()
     runtime = runtime or IiiRuntime()
     server = RelayServer((host, int(port)), runtime)
     server.start_loop()
     cfg = IiiConfig.load()
     if announce:
+        auth = " auth=on" if (cfg.relay_token or "").strip() else " auth=off"
         log(
             f"gretong-iii-relay {__version__} on http://{host}:{int(port)}  "
-            f"cli={cfg.cli}  exits={cfg.exits}  parallel={cfg.max_parallel}"
+            f"cli={cfg.cli}  exits={cfg.exits}  parallel={cfg.max_parallel}{auth}"
         )
         log(
             f"catalog: {len(runtime.catalog.models())} live model(s) "

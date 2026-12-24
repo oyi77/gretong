@@ -88,7 +88,7 @@ CLI_LIST = [BIG, MUSE, "paid-model", "cli-only"]
 def fake_attempt(script):
     """Build an attempt_fn from ``script(proxy, model_id) -> list[(kind, value)]``."""
 
-    async def attempt(cfg, prompt, model_id, proxy):
+    async def attempt(cfg, prompt, model_id, proxy, files=None):
         for kind, value in script(proxy, model_id):
             yield kind, value
 
@@ -760,6 +760,59 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             data = await r.json()
             self.assertEqual(data["model"], "@grt/iii/" + BIG)
             self.assertEqual(data["choices"][0]["message"]["content"], "from-iii")
+        finally:
+            await client.close()
+
+    async def test_gateway_anthropic_tool_use_json_and_stream(self) -> None:
+        def script(proxy, model_id):
+            payload = {"tool_calls": [{"name": "get_weather", "arguments": {"city": "Jakarta"}}]}
+            return [("text", json.dumps(payload))]
+
+        client = await self._client(script)
+        tools = [{
+            "name": "get_weather",
+            "description": "Look up weather",
+            "input_schema": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        }]
+        request = {
+            "model": "@grt/iii/" + BIG,
+            "max_tokens": 64,
+            "tools": tools,
+            "messages": [{"role": "user", "content": "What is the weather in Jakarta?"}],
+        }
+        try:
+            r = await client.post("/v1/messages", json=request)
+            self.assertEqual(r.status, 200)
+            msg = await r.json()
+            self.assertEqual(msg["stop_reason"], "tool_use")
+            uses = [b for b in msg["content"] if b.get("type") == "tool_use"]
+            self.assertEqual(len(uses), 1)
+            self.assertEqual(uses[0]["name"], "get_weather")
+            self.assertEqual(uses[0]["input"], {"city": "Jakarta"})
+
+            r = await client.post("/v1/messages", json={**request, "stream": True})
+            self.assertEqual(r.status, 200)
+            events: list[tuple[str, dict]] = []
+            for line in (await r.text()).splitlines():
+                if line.startswith("event: "):
+                    events.append((line[7:].strip(), {}))
+                elif line.startswith("data: ") and events:
+                    events[-1] = (events[-1][0], json.loads(line[6:]))
+            names = [name for name, _ in events]
+            self.assertIn("content_block_start", names)
+            starts = [d for n, d in events if n == "content_block_start"]
+            self.assertEqual(starts[0]["content_block"]["type"], "tool_use")
+            self.assertEqual(starts[0]["content_block"]["name"], "get_weather")
+            deltas = [d for n, d in events if n == "content_block_delta"]
+            self.assertEqual(deltas[0]["delta"]["type"], "input_json_delta")
+            self.assertEqual(json.loads(deltas[0]["delta"]["partial_json"]), {"city": "Jakarta"})
+            message_deltas = [d for n, d in events if n == "message_delta"]
+            self.assertEqual(message_deltas[-1]["delta"]["stop_reason"], "tool_use")
+            self.assertEqual(names[-1], "message_stop")
         finally:
             await client.close()
 

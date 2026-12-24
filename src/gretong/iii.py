@@ -24,6 +24,7 @@ proper, async, self-contained part of gretong:
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -37,7 +38,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from . import __version__
 from .paths import ensure_home, home_dir, store_dir
@@ -145,7 +146,7 @@ class IiiConfig:
     profile: str = ""
     work: str = ""
     exits: list[str] = field(default_factory=lambda: list(DEFAULT_EXITS))
-    timeout_s: int = 900
+    timeout_s: int = 300
     max_parallel: int = 4
     direct_first: bool = True
     direct_cooldown_s: float = 60.0
@@ -158,6 +159,12 @@ class IiiConfig:
     pinned_models: list[str] = field(default_factory=list)
     exclude_models: list[str] = field(default_factory=list)
     strict_models: bool = False
+    relay_token: str = ""
+    monitor_interval_s: float = 300.0
+    sync_nine_router: bool = False
+    nine_router_db: str = ""
+    nine_router_combo: str = "iii"
+    nine_router_prefix: str = "iii"
 
     @classmethod
     def path(cls) -> Path:
@@ -188,16 +195,20 @@ class IiiConfig:
         for key, caster in (
             ("timeout_s", int), ("max_parallel", int), ("direct_cooldown_s", float),
             ("exit_cooldown_s", float), ("models_ttl_s", float), ("cli_probe_timeout_s", float),
+            ("monitor_interval_s", float),
         ):
             if raw.get(key) is not None:
                 try:
                     setattr(cfg, key, caster(raw[key]))
                 except (TypeError, ValueError):
                     pass
-        for key in ("direct_first", "verify_cli_models", "strict_models"):
+        for key in ("direct_first", "verify_cli_models", "strict_models", "sync_nine_router"):
             if key in raw:
                 setattr(cfg, key, bool(raw[key]))
-        for key in ("models_url", "default_model"):
+        for key in ("models_url", "default_model", "relay_token", "nine_router_db"):
+            if raw.get(key):
+                setattr(cfg, key, str(raw[key]))
+        for key in ("nine_router_combo", "nine_router_prefix"):
             if raw.get(key):
                 setattr(cfg, key, str(raw[key]))
         for key in ("pinned_models", "exclude_models"):
@@ -230,10 +241,29 @@ class IiiConfig:
                 cfg.models_ttl_s = float(os.environ["III_MODELS_TTL"])
             except ValueError:
                 pass
-        for key, env_name in (("direct_first", "III_DIRECT_FIRST"), ("verify_cli_models", "III_VERIFY_CLI_MODELS"), ("strict_models", "III_STRICT_MODELS")):
+        for key, env_name in (
+            ("direct_first", "III_DIRECT_FIRST"),
+            ("verify_cli_models", "III_VERIFY_CLI_MODELS"),
+            ("strict_models", "III_STRICT_MODELS"),
+            ("sync_nine_router", "III_SYNC_NINE_ROUTER"),
+        ):
             parsed = _bool_env(env_name)
             if parsed is not None:
                 setattr(cfg, key, parsed)
+        if os.environ.get("III_RELAY_MONITOR_S"):
+            try:
+                cfg.monitor_interval_s = float(os.environ["III_RELAY_MONITOR_S"])
+            except ValueError:
+                pass
+        if os.environ.get("III_RELAY_TOKEN") is not None:
+            cfg.relay_token = os.environ.get("III_RELAY_TOKEN", "")
+        for key, env_name in (
+            ("nine_router_db", "NINEROUTER_DB"),
+            ("nine_router_combo", "NINEROUTER_COMBO"),
+            ("nine_router_prefix", "NINEROUTER_PREFIX"),
+        ):
+            if os.environ.get(env_name):
+                setattr(cfg, key, os.environ[env_name])
         if _bool_env("III_DISABLED"):
             cfg.enabled = False
 
@@ -248,7 +278,10 @@ class IiiConfig:
             cfg.work = str(sibling) if sibling and sibling.exists() else str(home_dir() / "iii-work")
         cfg.exits = [e for e in cfg.exits]
         cfg.max_parallel = max(1, int(cfg.max_parallel or 1))
-        cfg.timeout_s = max(5, int(cfg.timeout_s or 900))
+        cfg.timeout_s = max(5, int(cfg.timeout_s or 300))
+        cfg.monitor_interval_s = max(15.0, float(cfg.monitor_interval_s or 300.0))
+        cfg.nine_router_combo = (cfg.nine_router_combo or "iii").strip() or "iii"
+        cfg.nine_router_prefix = (cfg.nine_router_prefix or "iii").strip().rstrip("/") or "iii"
         return cfg
 
     @property
@@ -281,6 +314,12 @@ class IiiConfig:
             "pinned_models": list(self.pinned_models),
             "exclude_models": list(self.exclude_models),
             "strict_models": self.strict_models,
+            "relay_token": self.relay_token,
+            "monitor_interval_s": self.monitor_interval_s,
+            "sync_nine_router": self.sync_nine_router,
+            "nine_router_db": self.nine_router_db,
+            "nine_router_combo": self.nine_router_combo,
+            "nine_router_prefix": self.nine_router_prefix,
         }
 
     def save(self) -> None:
@@ -732,10 +771,184 @@ class IiiCatalog:
 
 
 # ------------------------------------------------------------------ prompt
-def build_prompt(messages: Any) -> str:
-    """Fold an OpenAI-style message list into the single task the CLI takes."""
+IMAGE_MIME_EXT = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/bmp": ".bmp",
+}
+MAX_IMAGE_ATTACHMENTS = 8
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+MAX_POSITIONAL_PROMPT_CHARS = 24000
+
+
+def extract_image_urls(messages: Any) -> list[str]:
+    """Collect ``image_url`` values from OpenAI-style message content."""
+    urls: list[str] = []
+    for msg in messages if isinstance(messages, list) else []:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") != "image_url":
+                continue
+            image = part.get("image_url")
+            if isinstance(image, dict):
+                image = image.get("url")
+            if isinstance(image, str) and image.strip():
+                urls.append(image.strip())
+                if len(urls) >= MAX_IMAGE_ATTACHMENTS:
+                    return urls
+    return urls
+
+
+@dataclass
+class PreparedAttachments:
+    paths: list[str] = field(default_factory=list)
+    temp_dir: str = ""
+    notes: list[str] = field(default_factory=list)
+
+    def cleanup(self) -> None:
+        if self.temp_dir:
+            shutil.rmtree(self.temp_dir, ignore_errors=True)
+            self.temp_dir = ""
+            self.paths = []
+
+
+def _download_image(url: str, timeout: float = 15.0) -> tuple[bytes, str]:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        ctype = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        data = resp.read(MAX_IMAGE_BYTES + 1)
+    if len(data) > MAX_IMAGE_BYTES:
+        raise ValueError("image is too large")
+    return data, ctype
+
+
+def _image_ext(url: str, content_type: str = "") -> str:
+    ext = IMAGE_MIME_EXT.get(content_type or "")
+    if ext:
+        return ext
+    suffix = Path(urlsplit(url).path).suffix.lower()
+    if suffix in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"):
+        return ".jpg" if suffix == ".jpeg" else suffix
+    return ".png"
+
+
+async def prepare_attachments(messages: Any) -> PreparedAttachments:
+    """Materialise image parts as temporary files for the CLI ``--file`` flag."""
+    prepared = PreparedAttachments()
+    urls = extract_image_urls(messages)
+    if not urls:
+        return prepared
+    try:
+        prepared.temp_dir = tempfile.mkdtemp(prefix="grt-iii-att-")
+    except OSError as exc:
+        prepared.notes.append(f"[attachments unavailable: {exc.__class__.__name__}]")
+        return prepared
+    for idx, url in enumerate(urls, 1):
+        try:
+            if url.startswith("data:"):
+                header, _, payload = url[5:].partition(",")
+                ctype = header.split(";", 1)[0].strip().lower()
+                if ";base64" in header.lower():
+                    raw = base64.b64decode(payload, validate=False)
+                else:
+                    raw = unquote(payload).encode("utf-8", "replace")
+                if len(raw) > MAX_IMAGE_BYTES:
+                    raise ValueError("image is too large")
+                ext = IMAGE_MIME_EXT.get(ctype) or ".png"
+            elif url.lower().startswith(("http://", "https://")):
+                raw, ctype = await asyncio.wait_for(
+                    asyncio.to_thread(_download_image, url), timeout=18.0
+                )
+                ext = _image_ext(url, ctype)
+            else:
+                raise ValueError("unsupported image URL")
+            if not raw:
+                raise ValueError("empty image")
+            path = Path(prepared.temp_dir) / f"image-{idx}{ext}"
+            path.write_bytes(raw)
+            prepared.paths.append(str(path))
+        except Exception as exc:
+            prepared.notes.append(f"[image #{idx} could not be loaded: {exc.__class__.__name__}]")
+    return prepared
+
+
+def normalize_tools(tools: Any) -> list[dict[str, Any]]:
+    """Normalise OpenAI/Anthropic function tool definitions to plain specs."""
+    specs: list[dict[str, Any]] = []
+    for item in tools if isinstance(tools, list) else []:
+        if not isinstance(item, dict):
+            continue
+        fn = item.get("function") if isinstance(item.get("function"), dict) else item
+        name = str(fn.get("name") or "").strip()
+        if not name:
+            continue
+        params = fn.get("parameters")
+        if not isinstance(params, dict):
+            params = {"type": "object", "properties": {}}
+        specs.append({
+            "name": name,
+            "description": str(fn.get("description") or ""),
+            "parameters": params,
+        })
+    return specs
+
+
+def tool_choice_mode(payload: dict[str, Any], specs: list[dict[str, Any]]) -> tuple[str, str]:
+    """Return ``(mode, forced_name)``; mode is none/auto/required/forced."""
+    choice = payload.get("tool_choice") if isinstance(payload, dict) else None
+    if not specs:
+        return "none", ""
+    if isinstance(choice, str):
+        low = choice.strip().lower()
+        if low == "none":
+            return "none", ""
+        if low in ("required", "any"):
+            return "required", ""
+        if low in specs_names(specs):
+            return "forced", low
+        return "auto", ""
+    if isinstance(choice, dict):
+        kind = str(choice.get("type") or "").lower()
+        if kind == "none":
+            return "none", ""
+        if kind in ("any", "required"):
+            return "required", ""
+        fn = choice.get("function") if isinstance(choice.get("function"), dict) else {}
+        name = str(fn.get("name") or choice.get("name") or "").strip()
+        if name and name in specs_names(specs):
+            return "forced", name
+    return "auto", ""
+
+
+def specs_names(specs: list[dict[str, Any]]) -> set[str]:
+    return {str(s.get("name") or "") for s in specs}
+
+
+def build_prompt(
+    messages: Any,
+    tools: Any = None,
+    tool_choice: Any = None,
+    options: Any = None,
+) -> str:
+    """Fold an OpenAI-style message list into the single task the CLI takes.
+
+    Supports assistant ``tool_calls`` / ``tool`` result messages, image
+    attachment markers, and a prompt-based function-calling shim for caller
+    provided tools.  ``temperature``/``max_tokens``/``stop`` have no CLI flags,
+    so they become soft generation hints when present.
+    """
+    specs = normalize_tools(tools)
+    mode, forced = tool_choice_mode({"tool_choice": tool_choice}, specs)
     system: list[str] = []
     turns: list[tuple[str, str]] = []
+    image_no = 0
     for msg in messages if isinstance(messages, list) else []:
         if not isinstance(msg, dict):
             continue
@@ -748,7 +961,11 @@ def build_prompt(messages: Any) -> str:
                     if part.get("type") == "text":
                         bits.append(str(part.get("text") or ""))
                     elif part.get("type") == "image_url":
-                        bits.append("[image]")
+                        image_no += 1
+                        bits.append(f"[image #{image_no}]")
+                    elif part.get("type") == "image":
+                        image_no += 1
+                        bits.append(f"[image #{image_no}]")
                 else:
                     bits.append(str(part))
             content = "\n".join(b for b in bits if b)
@@ -760,25 +977,228 @@ def build_prompt(messages: Any) -> str:
         if role in ("system", "developer"):
             system.append(content)
         elif role == "tool":
-            turns.append(("TOOL", content))
+            label = str(msg.get("name") or msg.get("tool_call_id") or "").strip()
+            turns.append((f"TOOL_RESULT({label})" if label else "TOOL_RESULT", content))
         elif role == "assistant":
-            turns.append(("ASSISTANT", content))
+            calls_text = ""
+            calls = msg.get("tool_calls")
+            if isinstance(calls, list) and calls:
+                rendered: list[dict[str, Any]] = []
+                for call in calls:
+                    if not isinstance(call, dict):
+                        continue
+                    fn = call.get("function") if isinstance(call.get("function"), dict) else call
+                    name = str(fn.get("name") or "").strip()
+                    if not name:
+                        continue
+                    args = fn.get("arguments")
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except Exception:
+                            pass
+                    rendered.append({"name": name, "arguments": args if args is not None else {}})
+                if rendered:
+                    calls_text = "ASSISTANT tool_calls: " + json.dumps(rendered, ensure_ascii=False, separators=(",", ":"))
+            body = "\n".join(x for x in (content.strip(), calls_text) if x)
+            turns.append(("ASSISTANT", body))
         else:
             turns.append(("USER", content))
     out: list[str] = []
     if system:
         out.append("SYSTEM INSTRUCTIONS:\n" + "\n\n".join(system))
+    if specs and mode != "none":
+        compact = json.dumps(specs, ensure_ascii=False, separators=(",", ":"))
+        rule = (
+            "TOOLS AVAILABLE (OpenAI function calling):\n" + compact + "\n\n"
+            "TOOL CALL PROTOCOL:\n"
+            "- Do NOT use your own built-in shell, file, edit or search tools for this request.\n"
+            "- If you need to call one or more caller tools, reply with ONLY one JSON object:\n"
+            "  {\"tool_calls\":[{\"name\":\"<tool name>\",\"arguments\":{...}}]}\n"
+            "- \"arguments\" must be a JSON object matching that tool's parameters schema.\n"
+            "- If no tool is needed, answer normally as plain text without wrapper JSON."
+        )
+        if mode == "forced" and forced:
+            rule += f"\n- You MUST call the tool \"{forced}\" now."
+        elif mode == "required":
+            rule += "\n- You MUST call at least one of the available tools now."
+        out.append(rule)
+    if image_no:
+        out.append(
+            f"The user attached {image_no} image(s) as files; look at the attachments and use the "
+            "[image #N] markers to map them to the message order."
+        )
+    opts = options if isinstance(options, dict) else {}
+    hints: list[str] = []
+    max_tokens = opts.get("max_tokens") or opts.get("max_completion_tokens")
+    if max_tokens is not None:
+        try:
+            mt = int(max_tokens)
+            if mt > 0:
+                hints.append(f"Keep the final answer under roughly {mt} tokens.")
+        except (TypeError, ValueError):
+            pass
+    temp = opts.get("temperature")
+    if temp is not None:
+        try:
+            tv = float(temp)
+            if tv <= 0.3:
+                hints.append("Be deterministic, literal and factual.")
+            elif tv >= 1.2:
+                hints.append("Be creative and varied.")
+        except (TypeError, ValueError):
+            pass
+    stop = opts.get("stop")
+    if isinstance(stop, str):
+        stop = [stop]
+    if isinstance(stop, list) and stop:
+        seqs = [str(s) for s in stop if isinstance(s, str) and s][:8]
+        if seqs:
+            hints.append("Never continue past any of these stop sequences: " + json.dumps(seqs, ensure_ascii=False))
+    if hints:
+        out.append("GENERATION HINTS:\n" + "\n".join(hints))
     for role, content in turns:
         out.append(f"{role}:\n{content}")
     out.append(FALLBACK_DIRECTIVES)
     return "\n\n".join(out)
 
 
-def build_command(cfg: IiiConfig, model_id: str) -> list[str]:
-    return [
+def build_command(cfg: IiiConfig, model_id: str, files: list[str] | None = None) -> list[str]:
+    cmd = [
         cfg.cli, "run", "--standalone", "--format", "json",
         "--model", f"opencode/{model_id}", "--auto",
     ]
+    for path in files or []:
+        cmd.extend(["--file", str(path)])
+    return cmd
+
+
+# -------------------------------------------------------- tool-call parsing
+def parse_tool_calls(text: str, allowed_names: set[str] | None = None) -> list[dict[str, Any]] | None:
+    """Extract emulated function calls from a model reply."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    candidates = [raw]
+    unfenced = raw
+    if unfenced.startswith("```"):
+        lines = unfenced.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        candidates.append("\n".join(lines).strip())
+    start, end = raw.find("{"), raw.rfind("}")
+    if start != -1 and end > start:
+        candidates.append(raw[start:end + 1])
+    for candidate in candidates:
+        try:
+            obj = json.loads(candidate)
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            if isinstance(obj.get("tool_calls"), list):
+                items = obj["tool_calls"]
+            elif obj.get("name") and "arguments" in obj:
+                items = [obj]
+            else:
+                continue
+        elif isinstance(obj, list):
+            items = obj
+        else:
+            continue
+        calls: list[dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            fn = item.get("function") if isinstance(item.get("function"), dict) else item
+            name = str(fn.get("name") or "").strip()
+            if not name or (allowed_names and name not in allowed_names):
+                continue
+            args = fn.get("arguments", {})
+            if isinstance(args, str):
+                try:
+                    json.loads(args)
+                    args_str = args
+                except Exception:
+                    args_str = json.dumps({})
+            else:
+                try:
+                    args_str = json.dumps(args if args is not None else {}, ensure_ascii=False, separators=(",", ":"))
+                except Exception:
+                    args_str = "{}"
+            calls.append({
+                "id": "call_" + uuid.uuid4().hex[:24],
+                "type": "function",
+                "function": {"name": name, "arguments": args_str},
+            })
+        if calls:
+            return calls
+    return None
+
+
+def finalize_tool_completion(
+    data: dict[str, Any], specs: list[dict[str, Any]], mode: str, forced: str = ""
+) -> dict[str, Any]:
+    """Rewrite a text completion into OpenAI ``tool_calls`` when applicable."""
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if not choices or not isinstance(choices[0], dict):
+        return data
+    choice = choices[0]
+    message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+    content = message.get("content")
+    if not isinstance(content, str):
+        return data
+    calls = parse_tool_calls(content, specs_names(specs))
+    if not calls:
+        return data
+    if mode == "forced" and forced:
+        matching = [c for c in calls if c["function"]["name"] == forced]
+        if not matching:
+            return data
+        calls = matching
+    message["content"] = None
+    message["tool_calls"] = calls
+    choice["finish_reason"] = "tool_calls"
+    return data
+
+
+async def completion_to_sse(data: dict[str, Any]) -> AsyncIterator[bytes]:
+    """Render a buffered chat completion as OpenAI chat.completion.chunk SSE."""
+    completion_id = str(data.get("id") or ("chatcmpl-" + uuid.uuid4().hex[:24]))
+    model = str(data.get("model") or "")
+    created = int(data.get("created") or time.time())
+    choices = data.get("choices") if isinstance(data.get("choices"), list) else []
+    choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+    message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+
+    def chunk(delta: dict[str, Any], finish: str | None = None) -> bytes:
+        obj = {
+            "id": completion_id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        }
+        return f"data: {json.dumps(obj, separators=(',', ':'), ensure_ascii=False)}\n\n".encode("utf-8")
+
+    yield chunk({"role": "assistant", "content": ""})
+    tool_calls = message.get("tool_calls") if isinstance(message.get("tool_calls"), list) else []
+    if tool_calls:
+        for index, call in enumerate(tool_calls):
+            yield chunk({"tool_calls": [{
+                "index": index,
+                "id": call.get("id"),
+                "type": call.get("type") or "function",
+                "function": call.get("function") or {},
+            }]})
+    else:
+        content = message.get("content")
+        if isinstance(content, str) and content:
+            yield chunk({"content": content})
+    finish = str(choice.get("finish_reason") or ("tool_calls" if tool_calls else "stop"))
+    yield chunk({}, finish)
+    yield b"data: [DONE]\n\n"
 
 
 def build_env(cfg: IiiConfig, proxy: str | None) -> dict[str, str]:
@@ -822,12 +1242,30 @@ class IiiResult:
 
 
 AttemptEvent = tuple[str, Any]
-AttemptFn = Callable[[IiiConfig, str, str, str | None], AsyncIterator[AttemptEvent]]
+AttemptFn = Callable[[IiiConfig, str, str, str | None, list[str] | None], AsyncIterator[AttemptEvent]]
 
 
-async def run_cli_attempt(cfg: IiiConfig, prompt: str, model_id: str, proxy: str | None) -> AsyncIterator[AttemptEvent]:
+async def run_cli_attempt(
+    cfg: IiiConfig,
+    prompt: str,
+    model_id: str,
+    proxy: str | None,
+    files: list[str] | None = None,
+) -> AsyncIterator[AttemptEvent]:
     """Run one CLI attempt, yielding ``text`` / ``error`` / ``usage`` events."""
-    cmd = build_command(cfg, model_id)
+    if files and len(prompt) > MAX_POSITIONAL_PROMPT_CHARS:
+        yield (
+            "error",
+            f"prompt with attachments exceeds {MAX_POSITIONAL_PROMPT_CHARS} characters",
+        )
+        return
+    cmd = build_command(cfg, model_id, files)
+    # The CLI only honours --file when the message is a positional argument;
+    # with stdin input the attachment is silently ignored.  Keep stdin for
+    # long prompts without attachments.
+    prompt_on_cli = bool(files)
+    if prompt_on_cli:
+        cmd.append(prompt)
     env = build_env(cfg, proxy)
     work = cfg.work
     try:
@@ -852,6 +1290,10 @@ async def run_cli_attempt(cfg: IiiConfig, prompt: str, model_id: str, proxy: str
 
     async def _feed() -> None:
         try:
+            if prompt_on_cli:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+                return
             assert proc.stdin is not None
             proc.stdin.write(prompt.encode("utf-8", "replace"))
             await proc.stdin.drain()
@@ -1050,14 +1492,17 @@ class IiiEngine:
                 out[key] = {"seconds_remaining": round(until - now, 1), "reason": self._cooldown_reasons.get(key, "")}
         return out
 
-    async def _consume(self, cfg: IiiConfig, prompt: str, model_id: str, proxy: str | None) -> IiiResult:
+    async def _consume(
+        self, cfg: IiiConfig, prompt: str, model_id: str, proxy: str | None,
+        files: list[str] | None = None,
+    ) -> IiiResult:
         started = time.time()
         text = ""
         error = ""
         tokens_in = tokens_out = 0
         reason = "stop"
         try:
-            async for kind, value in self.attempt_fn(cfg, prompt, model_id, proxy):
+            async for kind, value in self.attempt_fn(cfg, prompt, model_id, proxy, files):
                 if kind == "text":
                     text += str(value)
                 elif kind == "error":
@@ -1082,25 +1527,58 @@ class IiiEngine:
         if not model_id:
             raise IiiError(f"model {public_model} is not in the III catalog")
         messages = payload.get("messages") if isinstance(payload, dict) else None
-        prompt = build_prompt(messages)
+        specs = normalize_tools(payload.get("tools") if isinstance(payload, dict) else None)
+        choice = payload.get("tool_choice") if isinstance(payload, dict) else None
+        mode, forced = tool_choice_mode({"tool_choice": choice}, specs)
+        offered = specs if mode != "none" else None
+        prompt = build_prompt(messages, tools=offered, tool_choice=choice, options=payload)
+        prepared = await prepare_attachments(messages)
+        if prepared.notes:
+            prompt += "\n\nATTACHMENT NOTES:\n" + "\n".join(prepared.notes)
         self.stats["requests"] += 1
         plan = await self._usable_plan(cfg)
         if not plan:
+            prepared.cleanup()
             self.stats["failed"] += 1
             raise IiiError("every exit route is cooling down")
         sem = self._semaphore(cfg)
-        if stream:
-            return await self._complete_stream(cfg, public_model, model_id, prompt, plan, sem)
-        return await self._complete_json(cfg, public_model, model_id, prompt, plan, sem)
+        use_tools = bool(offered)
+        if stream and not use_tools:
+            try:
+                return await self._complete_stream(
+                    cfg, public_model, model_id, prompt, plan, sem,
+                    files=prepared.paths, cleanup=prepared.cleanup,
+                )
+            except BaseException:
+                prepared.cleanup()
+                raise
+        try:
+            completion = await self._complete_json(
+                cfg, public_model, model_id, prompt, plan, sem, files=prepared.paths
+            )
+            if use_tools and completion.data is not None:
+                finalize_tool_completion(completion.data, offered or [], mode, forced)
+            if stream:
+                return IiiCompletion(
+                    stream=True,
+                    chunks=completion_to_sse(completion.data or {}),
+                    model=public_model,
+                )
+            return completion
+        finally:
+            prepared.cleanup()
 
-    async def _complete_json(self, cfg: IiiConfig, public_model: str, model_id: str, prompt: str, plan: list[str | None], sem: asyncio.Semaphore) -> IiiCompletion:
+    async def _complete_json(
+        self, cfg: IiiConfig, public_model: str, model_id: str, prompt: str,
+        plan: list[str | None], sem: asyncio.Semaphore, files: list[str] | None = None,
+    ) -> IiiCompletion:
         errors: list[str] = []
         await sem.acquire()
         self.stats["active"] += 1
         try:
             for proxy in plan:
                 self.stats["attempts"] += 1
-                result = await self._consume(cfg, prompt, model_id, proxy)
+                result = await self._consume(cfg, prompt, model_id, proxy, files)
                 if result.text:
                     self._mark_success(proxy)
                     self.stats["ok"] += 1
@@ -1121,12 +1599,16 @@ class IiiEngine:
         self.stats["failed"] += 1
         raise IiiError("; ".join(errors[-3:]) or "all III attempts failed")
 
-    async def _complete_stream(self, cfg: IiiConfig, public_model: str, model_id: str, prompt: str, plan: list[str | None], sem: asyncio.Semaphore) -> IiiCompletion:
+    async def _complete_stream(
+        self, cfg: IiiConfig, public_model: str, model_id: str, prompt: str,
+        plan: list[str | None], sem: asyncio.Semaphore, files: list[str] | None = None,
+        cleanup: Callable[[], None] | None = None,
+    ) -> IiiCompletion:
         errors: list[str] = []
         await sem.acquire()
         for proxy in plan:
             self.stats["attempts"] += 1
-            gen = self.attempt_fn(cfg, prompt, model_id, proxy)
+            gen = self.attempt_fn(cfg, prompt, model_id, proxy, files)
             first_text: str | None = None
             usage: dict[str, Any] = {}
             error = ""
@@ -1203,10 +1685,14 @@ class IiiEngine:
                         pass
                     self.stats["active"] -= 1
                     sem.release()
+                    if cleanup is not None:
+                        cleanup()
 
             return IiiCompletion(stream=True, chunks=sse(), model=public_model)
         sem.release()
         self.stats["failed"] += 1
+        if cleanup is not None:
+            cleanup()
         raise IiiError("; ".join(errors[-3:]) or "all III attempts failed")
 
     # --------------------------------------------------------------- health

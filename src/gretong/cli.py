@@ -38,6 +38,8 @@ Usage:
   gretong relay [--port N]   run the standalone OpenAI-compatible III relay
   gretong relay start|stop|status
                              manage the relay as a background process
+  gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P] [--from-relay URL] [--token TOKEN] [--dry-run]
+                             sync 9Router's combo with the live III catalog (DB backed up first)
 
 Combo options:
   --no-rotate                always start from the first model
@@ -53,12 +55,16 @@ Environment:
   III_CLI                    path to the III / opencode CLI (auto-detected)
   III_PROFILE, III_WORK      profile and working directory for the CLI
   III_EXITS                  comma-separated exit proxy URLs (default :8123,:8125)
-  III_TIMEOUT                per-attempt timeout in seconds (default 900)
+  III_TIMEOUT                per-attempt timeout in seconds (default 300)
   III_MAX_PARALLEL           concurrent CLI attempts (default 4)
   III_DISABLED=1             disable the III engine
   III_MODELS_URL             feed used for the dynamic free-model catalog
   III_MODELS_TTL             catalog freshness in seconds (default 1800)
   III_STRICT_MODELS=1        reject unknown model names instead of falling back
+  III_RELAY_TOKEN            require Authorization: Bearer <token> on relay /v1/*
+  III_RELAY_MONITOR_S        relay health monitor / sync interval (default 300)
+  III_SYNC_NINE_ROUTER=1     keep the 9Router combo in sync with the catalog
+  NINEROUTER_DB, NINEROUTER_COMBO, NINEROUTER_PREFIX  9Router sync target
 
 Files:
   home      {home_dir()}
@@ -436,10 +442,16 @@ def cmd_iii(args: list[str]) -> int:
             return _err("usage: gretong iii set KEY VALUE")
         key, value = args[1].strip(), args[2].strip()
         cfg = IiiConfig.load()
-        string_keys = {"cli", "profile", "work", "default_model", "models_url"}
+        string_keys = {
+            "cli", "profile", "work", "default_model", "models_url",
+            "relay_token", "nine_router_db", "nine_router_combo", "nine_router_prefix",
+        }
         int_keys = {"timeout_s", "max_parallel"}
-        float_keys = {"direct_cooldown_s", "exit_cooldown_s", "models_ttl_s", "cli_probe_timeout_s"}
-        bool_keys = {"direct_first", "verify_cli_models", "strict_models"}
+        float_keys = {
+            "direct_cooldown_s", "exit_cooldown_s", "models_ttl_s",
+            "cli_probe_timeout_s", "monitor_interval_s",
+        }
+        bool_keys = {"direct_first", "verify_cli_models", "strict_models", "sync_nine_router"}
         list_keys = {"exits", "pinned_models", "exclude_models"}
         try:
             if key in string_keys:
@@ -529,6 +541,11 @@ def cmd_iii(args: list[str]) -> int:
     exits = ", ".join(f"{e.get('url')} {'up' if e.get('up') else 'down'}" for e in health.get("exits", [])) or "none"
     print(f"exits      {exits}")
     print(f"limits     parallel {cfg.max_parallel}, timeout {cfg.timeout_s}s, direct_first {'on' if cfg.direct_first else 'off'}")
+    sync_text = (
+        f"sync_9router={'on' if cfg.sync_nine_router else 'off'} combo={cfg.nine_router_combo} "
+        f"prefix={cfg.nine_router_prefix}"
+    )
+    print(f"relay      auth={'on' if cfg.relay_token else 'off'} monitor={cfg.monitor_interval_s:.0f}s {sync_text}")
     cooldowns = health.get("cooldowns") or {}
     if cooldowns:
         text = ", ".join(f"{k} {v.get('seconds_remaining')}s ({v.get('reason', '')})" for k, v in cooldowns.items())
@@ -542,11 +559,131 @@ def cmd_iii(args: list[str]) -> int:
     return 0
 
 
+def _relay_sync_nine_router(args: list[str]) -> int:
+    import asyncio
+
+    from .iii import IiiCatalog, IiiConfig
+    from .relay import (
+        default_9router_db,
+        fetch_relay_model_ids,
+        sync_nine_router_combo,
+    )
+
+    cfg = IiiConfig.load()
+    db_arg = ""
+    combo = cfg.nine_router_combo
+    prefix = cfg.nine_router_prefix
+    url = ""
+    token = cfg.relay_token
+    from_relay = False
+    dry_run = False
+    i = 0
+    while i < len(args):
+        token_arg = args[i]
+        if token_arg in ("--db", "--combo", "--prefix", "--token") and i + 1 < len(args):
+            value = args[i + 1]
+            i += 2
+            if token_arg == "--db":
+                db_arg = value
+            elif token_arg == "--combo":
+                combo = value
+            elif token_arg == "--prefix":
+                prefix = value.rstrip("/")
+            else:
+                token = value
+            continue
+        if token_arg == "--from-relay" and i + 1 < len(args) and not args[i + 1].startswith("--"):
+            from_relay = True
+            url = args[i + 1]
+            i += 2
+            continue
+        if token_arg.startswith("--db="):
+            db_arg = token_arg.split("=", 1)[1]
+        elif token_arg.startswith("--combo="):
+            combo = token_arg.split("=", 1)[1]
+        elif token_arg.startswith("--prefix="):
+            prefix = token_arg.split("=", 1)[1].rstrip("/")
+        elif token_arg.startswith("--token="):
+            token = token_arg.split("=", 1)[1]
+        elif token_arg.startswith("--from-relay="):
+            from_relay = True
+            url = token_arg.split("=", 1)[1]
+        elif token_arg == "--from-relay":
+            from_relay = True
+        elif token_arg == "--url" or token_arg.startswith("--url="):
+            return _err("use --from-relay URL (or --from-relay=URL)")
+        elif token_arg == "--dry-run":
+            dry_run = True
+        else:
+            return _err(f"unknown option for sync-nine-router: {token_arg}")
+        i += 1
+    if not combo or not prefix:
+        return _err("combo and prefix must not be empty")
+    db = default_9router_db(db_arg or cfg.nine_router_db)
+    if db is None:
+        return _err("9Router database not found (use --db PATH)")
+
+    default_id = ""
+    if from_relay:
+        target = url or "http://127.0.0.1:30200/v1/models"
+        try:
+            ids = fetch_relay_model_ids(target, token=token)
+        except Exception as exc:
+            return _err(f"could not read models from {target}: {exc}")
+        try:
+            preferred = IiiCatalog().default_id() or ""
+        except Exception:
+            preferred = ""
+        default_id = preferred if preferred in ids else (ids[0] if ids else "")
+        source = target
+    else:
+        catalog = IiiCatalog()
+        ok = False
+        try:
+            ok = asyncio.run(catalog.refresh(force=True))
+        except Exception as exc:
+            return _err(f"could not refresh the III catalog: {exc}")
+        cache = catalog.load_cache()
+        if not ok and not (isinstance(cache.get("models"), list) and cache.get("models")):
+            return _err(f"III catalog unavailable: {catalog.last_refresh_error or 'no answer'}")
+        ids = catalog.ids()
+        default_id = catalog.default_id() or ""
+        source = "live III catalog"
+    if not ids:
+        return _err("no III models available to sync")
+
+    try:
+        result = sync_nine_router_combo(
+            db, ids, combo_name=combo, prefix=prefix,
+            default_model=default_id, dry_run=dry_run,
+        )
+    except Exception as exc:
+        return _err(f"sync failed: {exc}")
+    old = result.get("old") or []
+    new = result.get("new") or []
+    if dry_run:
+        print(f"dry-run: 9Router combo {combo!r} in {result.get('db')}: {len(old)} -> {len(new)} model(s) (source: {source})")
+        return 0
+    if result.get("changed"):
+        print(f"9Router combo {combo!r} synced: {len(old)} -> {len(new)} model(s) from {source}")
+    else:
+        print(f"9Router combo {combo!r} already had {len(new)} live model(s)")
+    if result.get("backup"):
+        print(f"backup: {result['backup']}")
+    if result.get("connections_updated"):
+        print(f"provider connection defaultModel updated: {default_id} ({result['connections_updated']})")
+    for name in new:
+        print(f"  {name}")
+    return 0
+
+
 def cmd_relay(args: list[str]) -> int:
     from .paths import store_dir
     from .service import _kill_tree, _spawn_detached, _wait_port, pid_alive, port_free
 
     ensure_home()
+    if args and args[0] in ("sync-nine-router", "sync-9router", "sync"):
+        return _relay_sync_nine_router(args[1:])
     action = args[0] if args and args[0] in ("start", "stop", "status") else None
     pid_path = store_dir() / "relay.pid"
     meta_path = store_dir() / "relay.json"

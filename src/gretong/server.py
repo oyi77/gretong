@@ -279,11 +279,94 @@ class Gateway:
                 "usage": {"input_tokens": 0, "output_tokens": 0},
             },
         })
-        await _sse(resp, "content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
-        started_sent = False
+        block_index = 0
+        text_index: int | None = None
+        text_closed = False
+        had_block = False
+        tool_blocks: dict[int, dict[str, Any]] = {}
         finish_reason = "end_turn"
         output_tokens = 0
         buffer = ""
+
+        async def close_text() -> None:
+            nonlocal text_closed
+            if text_index is not None and not text_closed:
+                text_closed = True
+                await _sse(resp, "content_block_stop", {"type": "content_block_stop", "index": text_index})
+
+        async def close_tools() -> None:
+            for state in tool_blocks.values():
+                if state.get("block_index") is not None and not state.get("closed"):
+                    state["closed"] = True
+                    await _sse(resp, "content_block_stop", {"type": "content_block_stop", "index": state["block_index"]})
+
+        async def open_text() -> None:
+            nonlocal block_index, text_index, had_block, text_closed
+            if text_index is None:
+                text_index = block_index
+                block_index += 1
+                had_block = True
+                text_closed = False
+                await _sse(resp, "content_block_start", {
+                    "type": "content_block_start",
+                    "index": text_index,
+                    "content_block": {"type": "text", "text": ""},
+                })
+
+        async def emit_tool_delta(openai_index: int, call: dict[str, Any]) -> None:
+            nonlocal block_index, had_block
+            state = tool_blocks.get(openai_index)
+            if state is None:
+                state = {
+                    "block_index": None, "id": "", "name": "", "pending": [], "closed": False,
+                }
+                tool_blocks[openai_index] = state
+            if call.get("id"):
+                state["id"] = str(call["id"])
+            fn = call.get("function") if isinstance(call.get("function"), dict) else {}
+            if fn.get("name"):
+                state["name"] = str(fn["name"])
+            args = fn.get("arguments")
+            piece = ""
+            if isinstance(args, str):
+                piece = args
+            elif args is not None:
+                try:
+                    piece = json.dumps(args, separators=(",", ":"), ensure_ascii=False)
+                except Exception:
+                    piece = ""
+            if state.get("block_index") is None and state.get("name"):
+                await close_text()
+                state["block_index"] = block_index
+                block_index += 1
+                had_block = True
+                await _sse(resp, "content_block_start", {
+                    "type": "content_block_start",
+                    "index": state["block_index"],
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": state.get("id") or f"toolu_{uuid.uuid4().hex[:16]}",
+                        "name": state["name"],
+                        "input": {},
+                    },
+                })
+                for pending in state["pending"]:
+                    await _sse(resp, "content_block_delta", {
+                        "type": "content_block_delta",
+                        "index": state["block_index"],
+                        "delta": {"type": "input_json_delta", "partial_json": pending},
+                    })
+                state["pending"] = []
+            if piece:
+                if state.get("block_index") is None:
+                    state["pending"].append(piece)
+                elif not state.get("closed"):
+                    await _sse(resp, "content_block_delta", {
+                        "type": "content_block_delta",
+                        "index": state["block_index"],
+                        "delta": {"type": "input_json_delta", "partial_json": piece},
+                    })
+
         try:
             async for chunk in result.chunks or _empty_iter():
                 buffer += chunk.decode("utf-8", "replace")
@@ -307,8 +390,21 @@ class Gateway:
                         delta = choice.get("delta", {}) or {}
                         text = delta.get("content")
                         if isinstance(text, str) and text:
-                            started_sent = True
-                            await _sse(resp, "content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}})
+                            await open_text()
+                            await _sse(resp, "content_block_delta", {
+                                "type": "content_block_delta",
+                                "index": text_index,
+                                "delta": {"type": "text_delta", "text": text},
+                            })
+                        for call in delta.get("tool_calls") or []:
+                            if not isinstance(call, dict):
+                                continue
+                            raw_index = call.get("index")
+                            try:
+                                tool_idx = int(raw_index) if raw_index is not None else len(tool_blocks)
+                            except (TypeError, ValueError):
+                                tool_idx = len(tool_blocks)
+                            await emit_tool_delta(tool_idx, call)
                         if choice.get("finish_reason"):
                             finish_reason = map_stop_reason(str(choice["finish_reason"]))
                     usage = event.get("usage") if isinstance(event, dict) else None
@@ -316,9 +412,13 @@ class Gateway:
                         output_tokens = int(usage["completion_tokens"])
         except Exception:
             pass
-        if not started_sent:
-            pass
-        await _sse(resp, "content_block_stop", {"type": "content_block_stop", "index": 0})
+        await close_text()
+        await close_tools()
+        if not had_block:
+            await open_text()
+            await close_text()
+        if tool_blocks and finish_reason == "end_turn":
+            finish_reason = "tool_use"
         await _sse(resp, "message_delta", {
             "type": "message_delta",
             "delta": {"stop_reason": finish_reason, "stop_sequence": None},

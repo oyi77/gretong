@@ -84,9 +84,14 @@ Requirements: Python 3.10+, `pip`.
 
 ```bash
 pip install "git+https://github.com/oyi77/gretong.git"
-# or from a checkout
-pip install .
+# or from a checkout (editable)
+pip install -e .
 ```
+
+Both `gretong` and `gretong-py` console scripts run the same CLI.  On Windows
+an older Rust `gretong.exe` may already sit earlier on `PATH`; use `gretong-py`
+(with the Python 3.12 install: `py -3.12 -m pip install -e .`) to invoke this
+Python implementation without replacing that binary.
 
 One-line installers live in the repo root:
 
@@ -124,6 +129,9 @@ gretong iii on|off|config  enable/disable or print III configuration
 gretong iii set KEY VALUE  update a setting in store/iii.json
 gretong relay [--port N]   run the standalone OpenAI-compatible III relay
 gretong relay start [--port N] | stop | status   manage it in the background
+gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
+                 [--from-relay URL] [--token TOKEN] [--dry-run]
+                             sync 9Router's combo with the live III catalog
 ```
 
 ### III free-model engine
@@ -152,6 +160,39 @@ gretong relay start [--port N] | stop | status   manage it in the background
   `POST /v1/messages` work, combos can mix Workers AI and III members, and
   `GET /health` includes an `iii` section (CLI, model count, exits, stats,
   cooldowns).  Unknown `@grt/iii/...` names answer `404 GRT_MODEL_GONE`.
+* **Multimodal attachments.** OpenAI-style `image_url` parts (base64 `data:`
+  URLs or `http(s)` URLs, up to 8 images, 20 MB each) are materialised as
+  temporary files and attached with `--file`.  The CLI ignores `--file` when
+  the prompt arrives on stdin, so attachment requests pass the folded prompt as
+  a positional argument (and require it to fit in 24,000 characters; a longer
+  prompt fails clearly instead of dropping the image).  Temporary files are
+  always cleaned up afterwards.  The selected model must accept image input
+  (for example `mimo-v2.6-flash-free` or `deepseek-v4.1-flash-free`).
+* **Tool calling (OpenAI and Anthropic).** `tools` and `tool_choice` (`auto`,
+  `none`, `required`/`any`, or a specific function/tool) are translated through
+  a strict prompt-based JSON protocol; the CLI's built-in tools are explicitly
+  disabled for those requests.  Replies become OpenAI `tool_calls`
+  (`finish_reason: "tool_calls"`) or Anthropic `tool_use` blocks
+  (`stop_reason: "tool_use"`), and history with `assistant.tool_calls` plus
+  `tool` / `tool_result` messages is serialised back into the prompt.  Streaming
+  requests that use tools are buffered and converted to SSE, including
+  tool-call deltas and Anthropic `input_json_delta` events.
+
+#### III parameter support
+
+The III CLI's `run` command has no sampling flags, so parameters are **not**
+silently claimed to be forwarded:
+
+| Request field | III engine handling |
+| --- | --- |
+| `messages`, `stream`, `tools`, `tool_choice`, `image_url` | Real translation (see above) |
+| `max_tokens`, `max_completion_tokens` | Soft prompt hint ("keep under roughly N tokens") |
+| `temperature` | Soft prompt hint (≤ 0.3 deterministic, ≥ 1.2 creative) |
+| `stop` | Soft prompt hint asking the model to avoid the sequences |
+| `top_p`, `presence_penalty`, `frequency_penalty`, `seed`, `response_format`, `parallel_tool_calls`, `reasoning_effort` | Ignored by the III engine (no CLI flag) |
+
+Workers AI upstream models keep using the gateway's own parameter forwarding;
+the table describes III models and the standalone relay.
 
 #### Standalone relay (9Router)
 
@@ -161,16 +202,57 @@ runs under any Python 3.10+:
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET | `/v1/models` | live catalog (`id`, `owned_by: "opencode"`, limits, capabilities) |
-| POST | `/v1/chat/completions` | OpenAI chat completions, stream SSE or JSON; any path ending in `chat/completions` is accepted |
-| GET | `/health` | relay, CLI, exits, model count and stats |
+| GET | `/v1/models` | live catalog (`id`, `owned_by: "opencode"`, limits, capabilities); bearer auth if enabled |
+| POST | `/v1/chat/completions` | OpenAI chat completions, stream SSE or JSON; any path ending in `chat/completions` is accepted; tools, images and soft hints supported |
+| GET | `/health` | public health: CLI, exits, catalog freshness, stats, active cooldowns, auth/monitor state |
+
+**Optional bearer auth.** Relay `/v1/*` endpoints are open by default so
+existing clients such as 9Router keep working.  Set `III_RELAY_TOKEN` (or
+`relay_token` in `store/iii.json`) to require
+`Authorization: Bearer <token>` (or `X-API-Key: <token>`).  `/health` stays
+public for local monitoring.  When calling the sync command against a
+token-protected relay, pass `--token` or set `III_RELAY_TOKEN`.
+
+**Logging and monitoring.** The relay tees every log line to stdout and to a
+rotating `logs/relay.log` (1 MB × 3 backups).  A background monitor checks
+health every `III_RELAY_MONITOR_S` seconds (default 300, minimum 15) and logs one
+compact heartbeat line per interval covering exit up/down state, catalog count,
+source, staleness, active/request counters and cooldowns.  Errors and sync
+changes are logged only when they change, so idle output stays quiet.  The same
+status is available from `/health` under `monitor`.
+
+**Timeout tuning.** Per-attempt timeout defaults to 300 s (`III_TIMEOUT`).
+The launcher `C:\opencode\relay.py` clamps the historical service setting
+`III_TIMEOUT=900` down to 300 s by default; set `III_TIMEOUT_CAP=0` to disable
+that clamp or set another cap in seconds.  Existing service environments still
+require a service restart to pick up launcher changes.
+
+**9Router combo sync.** The relay can synchronise 9Router's combo to the live
+catalog:
+
+```bash
+gretong-py relay sync-nine-router --dry-run
+gretong-py relay sync-nine-router
+# or read the ids from a running relay (works with token auth)
+gretong-py relay sync-nine-router --from-relay http://127.0.0.1:30200/v1/models --token "$III_RELAY_TOKEN"
+```
+
+It rewrites the combo row (default `iii`) to `iii/<live-id>` names, updates the
+matching provider connection's `defaultModel` only when needed, and skips
+backups/writes entirely when nothing changed.  Before any write it takes a
+consistent sqlite backup next to the DB (`data.sqlite.bak-YYYYMMDD-HHMMSS`)
+using sqlite's online backup API, which safely handles 9Router's WAL mode.
+Options: `--db PATH` (default auto-detected `%APPDATA%\9router\db\data.sqlite`,
+or `NINEROUTER_DB`), `--combo NAME`, `--prefix P`, `--dry-run`.  Set
+`III_SYNC_NINE_ROUTER=1` to let the relay monitor run the same sync
+automatically whenever the live catalog changes.
 
 Existing clients that still send stale model names (for example
 `minimax-m3.1-flash-free` or `deepseek-v4.1-flash-1214-free`) are mapped to the
 closest live model, or to the default model; set `III_STRICT_MODELS=1` to
-answer `404` instead.  That keeps the 9Router combo `iii` working even though
-its stored model list predates the current catalog.  Upstream rate limits keep
-the legacy contract: HTTP 429
+answer `404` instead.  That compatibility fallback keeps older clients and
+unsynced combos working while the stored combo is updated.  Upstream rate limits
+keep the legacy contract: HTTP 429
 `{"error":{"message":"free usage limit reached or the upstream refused the request","type":"rate_limit_error","code":"rate_limit_exceeded",...}}`.
 
 `C:\opencode\relay.py` is now a thin launcher for this module: the service
@@ -179,7 +261,8 @@ command (`python C:\opencode\relay.py --port 30200`) and the `III_CLI`,
 reuses `~/.gretong` (so the CLI and relay share `store/iii.json` and the model
 cache) and falls back to `C:\opencode\gretong-home` when that directory is not
 writable for the service account.  Restart the relay service once (as
-administrator) to replace the running legacy process.
+administrator) to replace the running legacy process and activate the new
+engine/timeout cap.
 
 ### Combo rotation
 
@@ -246,8 +329,13 @@ Home defaults to `~/.gretong`; override with `GRETONG_HOME`.
 │   └── burned.json        routes / networks / observed exit IPs
 └── logs/
     ├── serve.out          service stdout + evt-farm-* lines
+    ├── relay.log          standalone relay log (rotates at 1 MB, 3 backups)
     └── diag-YYYY-MM-DD.log  request diagnostics (redacted)
 ```
+
+The 9Router database (`%APPDATA%\9router\db\data.sqlite`, WAL mode) lives
+outside the gretong home; `sync-nine-router` writes timestamped
+`data.sqlite.bak-*` backups next to it before changing anything.
 
 `store/config.json` default:
 
@@ -274,7 +362,8 @@ Home defaults to `~/.gretong`; override with `GRETONG_HOME`.
 | `III_CLI` | path to the III / opencode CLI (default `C:\opencode\opencode-cli.exe` or `opencode-cli` on PATH) |
 | `III_PROFILE`, `III_WORK` | profile and working directory passed to the CLI |
 | `III_EXITS` | comma-separated exit proxy URLs (default `http://127.0.0.1:8123,http://127.0.0.1:8125`) |
-| `III_TIMEOUT` | per-attempt timeout in seconds (default `900`) |
+| `III_TIMEOUT` | per-attempt timeout in seconds (default `300`) |
+| `III_TIMEOUT_CAP` | launcher `C:\opencode\relay.py` clamps `III_TIMEOUT` to this value (default `300`; `0` disables) |
 | `III_MAX_PARALLEL` | concurrent CLI attempts (default `4`) |
 | `III_MODELS_URL` | model feed for the dynamic catalog |
 | `III_MODELS_TTL` | catalog freshness in seconds (default `1800`) |
@@ -283,13 +372,19 @@ Home defaults to `~/.gretong`; override with `GRETONG_HOME`.
 | `III_STRICT_MODELS` | set `1` to reject unknown/stale model names instead of falling back |
 | `III_DISABLED` | set `1` to disable the III engine completely |
 | `III_RELAY_PORT`, `III_RELAY_HOST` | defaults for `gretong relay` (default `30200`, `127.0.0.1`) |
+| `III_RELAY_TOKEN` | optional bearer token required on relay `/v1/*` (default off) |
+| `III_RELAY_MONITOR_S` | relay health monitor/sync interval in seconds (default `300`, minimum `15`) |
+| `III_SYNC_NINE_ROUTER` | set `1` to auto-sync 9Router's combo from the relay monitor |
+| `NINEROUTER_DB`, `NINEROUTER_COMBO`, `NINEROUTER_PREFIX` | 9Router sync target overrides (combo default `iii`) |
 
 Settings in `store/iii.json` (written by `gretong iii set KEY VALUE`):
 `enabled`, `cli`, `profile`, `work`, `exits`, `timeout_s`, `max_parallel`,
 `direct_first`, `direct_cooldown_s`, `exit_cooldown_s`, `models_url`,
 `models_ttl_s`, `verify_cli_models`, `cli_probe_timeout_s`, `default_model`,
-`pinned_models`, `exclude_models`, `strict_models`.  Environment variables win
-over the file.
+`pinned_models`, `exclude_models`, `strict_models`, `relay_token`,
+`monitor_interval_s`, `sync_nine_router`, `nine_router_db`,
+`nine_router_combo`, `nine_router_prefix`.  Environment variables win over the
+file.
 
 ## Vault format
 
@@ -346,6 +441,15 @@ Known differences / limits:
 * `update` prints the upgrade instructions instead of swapping the running
   binary in place.
 * The original TUI is replaced by a lightweight status panel.
+* The III CLI exposes no sampling flags: `temperature`, `max_tokens`/stop are
+  only soft prompt hints on III models; other sampling fields are ignored
+  there (Workers AI forwarding is unchanged).  Tool calling on III models is
+  prompt-emulated and depends on model compliance; tool-enabled streams are
+  buffered before SSE conversion.  See "III parameter support" above.
+* Relay bearer auth is optional and off by default; enable it with
+  `III_RELAY_TOKEN` after confirming client headers.  A running legacy
+  `iii-relay` service needs one administrator restart to load the thin
+  launcher/new engine (and the 300 s timeout cap).
 
 ## Disclaimer
 

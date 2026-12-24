@@ -1,0 +1,527 @@
+"""HTTP gateway: OpenAI-compatible /v1 plus Anthropic /v1/messages."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+import uuid
+from typing import Any, AsyncIterator
+
+from aiohttp import web
+
+from . import __version__
+from .catalog import Catalog, PREFIX
+from .combos import ComboRouter, combo_public_name, find_combo
+from .config import Config, diag_log
+from .farmer import Farmer
+from .upstream import Completion, Upstream, UpstreamError, build_payload
+from .vault import Pool
+
+ERROR_NOT_A_GRT = {
+    "error": {
+        "type": "invalid_request",
+        "code": "GRT_NOT_A_GRT_MODEL",
+        "message": "Only gretong models can be requested. Run 'gretong models' to list the available @grt/ names.",
+    }
+}
+ERROR_NOT_ENABLED = {
+    "error": {
+        "type": "invalid_request",
+        "code": "GRT_MODEL_NOT_ENABLED",
+        "message": "the model exists but is not enabled in the panel; run 'gretong models' to see the enabled list.",
+    }
+}
+ERROR_ALL_LANES = {
+    "error": {
+        "type": "upstream_unavailable",
+        "code": "GRT_ALL_LANES_FAILED",
+        "message": "The request could not be completed. All routes are temporarily unavailable. Please try again later.",
+    }
+}
+
+
+def error_gone(model: str) -> dict[str, Any]:
+    return {
+        "error": {
+            "type": "invalid_request",
+            "code": "GRT_MODEL_GONE",
+            "message": f"{model} is no longer available. Run 'gretong models' to see the current list.",
+        }
+    }
+
+
+def _compact(payload: Any) -> str:
+    return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+
+
+def _text(status: int, text: str) -> web.Response:
+    return web.Response(status=status, text=text, content_type="text/plain", charset="utf-8")
+
+
+def _json_error(payload: dict[str, Any], status: int) -> web.Response:
+    # The binary serves JSON errors as text/plain bodies.
+    return _text(status, _compact(payload))
+
+
+class GatewayError(Exception):
+    def __init__(self, status: int, payload: dict[str, Any]) -> None:
+        super().__init__(payload)
+        self.status = status
+        self.payload = payload
+
+
+class Gateway:
+    def __init__(self, config: Config | None = None) -> None:
+        self.base_config = config or Config.load()
+        self.pool = Pool()
+        self.catalog = Catalog()
+        self.router = ComboRouter()
+        self.upstream = Upstream(self.pool, self.catalog)
+        self.farmer = Farmer(self.pool, self.catalog, self.base_config)
+        self.started_at = time.time()
+        self.farm_task: asyncio.Task[None] | None = None
+        self._background: list[asyncio.Task[Any]] = []
+
+    # ------------------------------------------------------------- helpers
+    def config(self) -> Config:
+        cfg = Config.load()
+        return cfg
+
+    def _resolve_names(self, model: str, cfg: Config) -> list[str]:
+        """Validate ``model`` and return ordered upstream model names."""
+        model = str(model or "").strip()
+        if not model:
+            raise GatewayError(400, {"_text": "missing model"})
+        if not model.startswith(PREFIX):
+            raise GatewayError(400, ERROR_NOT_A_GRT)
+        combo = find_combo(cfg, model)
+        if combo is not None:
+            plan = self.router.plan(combo)
+            return plan.models
+        offers = self.catalog.load()
+        if model not in offers:
+            raise GatewayError(404, error_gone(model))
+        enabled = set(cfg.models or [])
+        if enabled and model not in enabled:
+            raise GatewayError(400, ERROR_NOT_ENABLED)
+        return [model]
+
+    def _public_models(self, cfg: Config) -> list[str]:
+        ids: list[str] = []
+        for combo in cfg.combos:
+            ids.append(combo_public_name(combo))
+        offers = self.catalog.load()
+        enabled = list(cfg.models) if cfg.models else list(offers.keys())
+        for name in enabled:
+            if name in offers and name not in ids:
+                ids.append(name)
+        return ids
+
+    async def execute(self, model: str, payload: dict[str, Any], stream: bool) -> Completion:
+        cfg = self.config()
+        names = self._resolve_names(model, cfg)
+        if not names:
+            raise GatewayError(503, ERROR_ALL_LANES)
+        try:
+            return await self.upstream.complete(payload, names, stream=stream)
+        except UpstreamError:
+            raise GatewayError(503, ERROR_ALL_LANES) from None
+
+    # ------------------------------------------------------------- handlers
+    async def handle_models(self, request: web.Request) -> web.Response:
+        cfg = self.config()
+        data = [{"id": mid, "object": "model", "owned_by": "gretong"} for mid in self._public_models(cfg)]
+        return web.Response(text=_compact({"data": data, "object": "list"}), content_type="application/json")
+
+    async def handle_root(self, request: web.Request) -> web.Response:
+        return web.Response(status=404)
+
+    async def _read_chat_body(self, request: web.Request) -> dict[str, Any] | web.Response:
+        raw = await request.read()
+        try:
+            body = json.loads(raw)
+        except Exception:
+            return _text(400, "invalid JSON body")
+        if not isinstance(body, dict):
+            return _text(400, "invalid JSON body")
+        return body
+
+    def _prepare_upstream_payload(self, body: dict[str, Any], cfg: Config) -> dict[str, Any]:
+        return build_payload(body, caveman=cfg.caveman, rtk=cfg.rtk, ponytail=cfg.ponytail)
+
+    async def handle_chat(self, request: web.Request) -> web.StreamResponse:
+        body = await self._read_chat_body(request)
+        if isinstance(body, web.Response):
+            return body
+        model = body.get("model")
+        if not isinstance(model, str) or not model.strip():
+            return _text(400, "missing model")
+        cfg = self.config()
+        stream = bool(body.get("stream"))
+        payload = self._prepare_upstream_payload(body, cfg)
+        started = time.time()
+        try:
+            result = await self.execute(model, payload, stream=stream)
+        except GatewayError as exc:
+            status, data = exc.status, exc.payload
+            if "_text" in data:
+                diag_log("chat-error", status=status, latency_ms=int((time.time() - started) * 1000))
+                return _text(status, str(data["_text"]))
+            diag_log("chat-error", status=status, latency_ms=int((time.time() - started) * 1000), fp=_code_of(data))
+            if stream:
+                body = ("data: " + _compact(data) + "\n\n").encode("utf-8")
+                return web.Response(status=200, body=body, headers={"Content-Type": "text/event-stream"})
+            return _json_error(data, status)
+
+        diag_log("chat-ok", status=200, latency_ms=int((time.time() - started) * 1000))
+        if stream and result.chunks is not None:
+            resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
+            await resp.prepare(request)
+            try:
+                async for chunk in result.chunks:
+                    await resp.write(chunk)
+            except Exception:
+                pass
+            await resp.write_eof()
+            return resp
+        return web.Response(text=_compact(result.data), content_type="application/json")
+
+    # ------------------------------------------------------------ anthropic
+    async def handle_messages(self, request: web.Request) -> web.StreamResponse:
+        body = await self._read_chat_body(request)
+        if isinstance(body, web.Response):
+            return body
+        model = body.get("model")
+        if not isinstance(model, str) or not model.strip():
+            return _text(400, "missing model")
+        cfg = self.config()
+        stream = bool(body.get("stream"))
+        payload = anthropic_to_openai(body, cfg)
+        started = time.time()
+        try:
+            result = await self.execute(model, payload, stream=stream)
+        except GatewayError as exc:
+            data = exc.payload
+            if "_text" in data:
+                return _text(exc.status, str(data["_text"]))
+            err = anthropic_error(data)
+            diag_log("messages-error", status=exc.status, latency_ms=int((time.time() - started) * 1000), fp=_code_of(data))
+            if stream:
+                resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
+                await resp.prepare(request)
+                await _sse(resp, "error", err)
+                await resp.write_eof()
+                return resp
+            return web.Response(status=exc.status, text=_compact(err), content_type="application/json")
+        diag_log("messages-ok", status=200, latency_ms=int((time.time() - started) * 1000))
+        if stream:
+            resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
+            await resp.prepare(request)
+            await self._stream_anthropic(resp, model, result)
+            await resp.write_eof()
+            return resp
+        return web.Response(text=_compact(openai_to_anthropic(result.data or {}, model)), content_type="application/json")
+
+    async def _stream_anthropic(self, resp: web.StreamResponse, model: str, result: Completion) -> None:
+        message_id = "msg_" + uuid.uuid4().hex[:24]
+        await _sse(resp, "message_start", {
+            "type": "message_start",
+            "message": {
+                "id": message_id,
+                "type": "message",
+                "role": "assistant",
+                "model": model,
+                "content": [],
+                "stop_reason": None,
+                "stop_sequence": None,
+                "usage": {"input_tokens": 0, "output_tokens": 0},
+            },
+        })
+        await _sse(resp, "content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
+        started_sent = False
+        finish_reason = "end_turn"
+        output_tokens = 0
+        buffer = ""
+        try:
+            async for chunk in result.chunks or _empty_iter():
+                buffer += chunk.decode("utf-8", "replace")
+                while "\n" in buffer:
+                    line, buffer = buffer.split("\n", 1)
+                    line = line.strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_text = line[5:].strip()
+                    if not data_text or data_text == "[DONE]":
+                        continue
+                    try:
+                        event = json.loads(data_text)
+                    except Exception:
+                        continue
+                    if isinstance(event, dict) and "error" in event:
+                        await _sse(resp, "error", anthropic_error(event))
+                        await _sse(resp, "message_stop", {"type": "message_stop"})
+                        return
+                    for choice in event.get("choices", []) if isinstance(event, dict) else []:
+                        delta = choice.get("delta", {}) or {}
+                        text = delta.get("content")
+                        if isinstance(text, str) and text:
+                            started_sent = True
+                            await _sse(resp, "content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}})
+                        if choice.get("finish_reason"):
+                            finish_reason = map_stop_reason(str(choice["finish_reason"]))
+                    usage = event.get("usage") if isinstance(event, dict) else None
+                    if isinstance(usage, dict) and usage.get("completion_tokens"):
+                        output_tokens = int(usage["completion_tokens"])
+        except Exception:
+            pass
+        if not started_sent:
+            pass
+        await _sse(resp, "content_block_stop", {"type": "content_block_stop", "index": 0})
+        await _sse(resp, "message_delta", {
+            "type": "message_delta",
+            "delta": {"stop_reason": finish_reason, "stop_sequence": None},
+            "usage": {"output_tokens": output_tokens},
+        })
+        await _sse(resp, "message_stop", {"type": "message_stop"})
+
+    async def handle_health(self, request: web.Request) -> web.Response:
+        return web.Response(text=_compact({"status": "ok", "version": __version__}), content_type="application/json")
+
+    # --------------------------------------------------------------- lifecycle
+    async def on_startup(self, app: web.Application) -> None:
+        self.pool.ensure_file()
+        cfg = self.config()
+        if cfg.farming_enabled:
+            self.farm_task = asyncio.create_task(self.farmer.run_forever(), name="gretong-farm")
+
+    async def on_cleanup(self, app: web.Application) -> None:
+        self.farmer.stop()
+        if self.farm_task:
+            self.farm_task.cancel()
+            try:
+                await self.farm_task
+            except Exception:
+                pass
+
+
+GATEWAY_KEY = web.AppKey("gateway", Gateway)
+
+
+def create_app(config: Config | None = None) -> web.Application:
+    gateway = Gateway(config)
+    app = web.Application(client_max_size=32 * 1024 * 1024)
+    app[GATEWAY_KEY] = gateway
+    app.on_startup.append(gateway.on_startup)
+    app.on_cleanup.append(gateway.on_cleanup)
+    app.router.add_get("/", gateway.handle_root)
+    app.router.add_get("/v1/models", gateway.handle_models)
+    app.router.add_post("/v1/chat/completions", gateway.handle_chat)
+    app.router.add_post("/v1/messages", gateway.handle_messages)
+    app.router.add_get("/health", gateway.handle_health)
+    return app
+
+
+async def _empty_iter() -> AsyncIterator[bytes]:
+    if False:
+        yield b""
+
+
+async def _sse(resp: web.StreamResponse, event: str, data: dict[str, Any]) -> None:
+    payload = f"event: {event}\ndata: {_compact(data)}\n\n"
+    await resp.write(payload.encode("utf-8"))
+
+
+def _code_of(payload: dict[str, Any]) -> str:
+    try:
+        return str(payload["error"]["code"])[:4]
+    except Exception:
+        return "0000"
+
+
+# ----------------------------------------------------------- conversions
+def _content_to_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                if item.get("type") == "text" and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+                elif isinstance(item.get("content"), str):
+                    parts.append(item["content"])
+        return "\n".join(parts)
+    return ""
+
+
+def _anthropic_image(block: dict[str, Any]) -> dict[str, Any] | None:
+    source = block.get("source") or {}
+    if source.get("type") == "base64" and source.get("data"):
+        media = source.get("media_type") or "image/png"
+        return {"type": "image_url", "image_url": {"url": f"data:{media};base64,{source['data']}"}}
+    if source.get("type") == "url" and source.get("url"):
+        return {"type": "image_url", "image_url": {"url": source["url"]}}
+    return None
+
+
+def anthropic_to_openai(body: dict[str, Any], cfg: Config) -> dict[str, Any]:
+    messages: list[dict[str, Any]] = []
+    system = body.get("system")
+    if system:
+        messages.append({"role": "system", "content": _content_to_text(system)})
+    for msg in body.get("messages") or []:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user")
+        content = msg.get("content")
+        if isinstance(content, str):
+            messages.append({"role": role, "content": content})
+            continue
+        if not isinstance(content, list):
+            messages.append({"role": role, "content": _content_to_text(content)})
+            continue
+        if role == "assistant":
+            texts: list[str] = []
+            tool_calls: list[dict[str, Any]] = []
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "text":
+                    texts.append(str(block.get("text") or ""))
+                elif block.get("type") == "tool_use":
+                    tool_calls.append({
+                        "id": str(block.get("id") or f"call_{uuid.uuid4().hex[:12]}"),
+                        "type": "function",
+                        "function": {"name": str(block.get("name") or ""), "arguments": json.dumps(block.get("input") or {}, separators=(",", ":"))},
+                    })
+            out: dict[str, Any] = {"role": "assistant", "content": "\n".join(t for t in texts if t) or None}
+            if tool_calls:
+                out["tool_calls"] = tool_calls
+            if out["content"] is None:
+                out["content"] = ""
+            messages.append(out)
+        else:
+            parts: list[dict[str, Any]] = []
+            tool_results: list[dict[str, Any]] = []
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "text":
+                    parts.append({"type": "text", "text": str(block.get("text") or "")})
+                elif block.get("type") == "image":
+                    img = _anthropic_image(block)
+                    if img:
+                        parts.append(img)
+                elif block.get("type") == "tool_result":
+                    tool_results.append({
+                        "role": "tool",
+                        "tool_call_id": str(block.get("tool_use_id") or ""),
+                        "content": _content_to_text(block.get("content")),
+                    })
+            if tool_results:
+                messages.extend(tool_results)
+            if parts:
+                if all(p.get("type") == "text" for p in parts):
+                    messages.append({"role": "user", "content": "\n".join(p["text"] for p in parts)})
+                else:
+                    messages.append({"role": "user", "content": parts})
+            elif not tool_results:
+                messages.append({"role": "user", "content": ""})
+    out_body: dict[str, Any] = {"messages": messages}
+    if body.get("max_tokens") is not None:
+        out_body["max_tokens"] = body["max_tokens"]
+    for key in ("temperature", "top_p", "stream"):
+        if key in body:
+            out_body[key] = body[key]
+    if body.get("stop_sequences"):
+        out_body["stop"] = body["stop_sequences"]
+    tools = []
+    for tool in body.get("tools") or []:
+        if isinstance(tool, dict) and tool.get("name"):
+            tools.append({
+                "type": "function",
+                "function": {
+                    "name": str(tool["name"]),
+                    "description": str(tool.get("description") or ""),
+                    "parameters": tool.get("input_schema") or {"type": "object", "properties": {}},
+                },
+            })
+    if tools:
+        out_body["tools"] = tools
+        choice = body.get("tool_choice")
+        if isinstance(choice, dict):
+            kind = choice.get("type")
+            if kind == "any":
+                out_body["tool_choice"] = "required"
+            elif kind == "tool" and choice.get("name"):
+                out_body["tool_choice"] = {"type": "function", "function": {"name": choice["name"]}}
+            elif kind == "none":
+                out_body["tool_choice"] = "none"
+    return build_payload(out_body, caveman=cfg.caveman, rtk=cfg.rtk, ponytail=cfg.ponytail)
+
+
+def map_stop_reason(reason: str) -> str:
+    return {"stop": "end_turn", "length": "max_tokens", "tool_calls": "tool_use", "content_filter": "end_turn"}.get(reason, "end_turn")
+
+
+def openai_to_anthropic(data: dict[str, Any], model: str) -> dict[str, Any]:
+    choice = (data.get("choices") or [{}])[0] if isinstance(data.get("choices"), list) else {}
+    message = choice.get("message") or {}
+    content: list[dict[str, Any]] = []
+    text = message.get("content")
+    reasoning = message.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning:
+        content.append({"type": "thinking", "thinking": reasoning})
+    if isinstance(text, str) and text:
+        content.append({"type": "text", "text": text})
+    for call in message.get("tool_calls") or []:
+        if not isinstance(call, dict):
+            continue
+        fn = call.get("function") or {}
+        args_raw = fn.get("arguments")
+        try:
+            args = json.loads(args_raw) if isinstance(args_raw, str) and args_raw else (args_raw if isinstance(args_raw, dict) else {})
+        except Exception:
+            args = {}
+        content.append({"type": "tool_use", "id": str(call.get("id") or f"toolu_{uuid.uuid4().hex[:16]}"), "name": str(fn.get("name") or ""), "input": args})
+    if not content:
+        content.append({"type": "text", "text": ""})
+    usage = data.get("usage") or {}
+    return {
+        "id": "msg_" + str(data.get("id") or uuid.uuid4().hex)[:24].replace("-", ""),
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": content,
+        "stop_reason": map_stop_reason(str(choice.get("finish_reason") or "stop")),
+        "stop_sequence": None,
+        "usage": {
+            "input_tokens": int(usage.get("prompt_tokens") or 0),
+            "output_tokens": int(usage.get("completion_tokens") or 0),
+        },
+    }
+
+
+def anthropic_error(payload: dict[str, Any]) -> dict[str, Any]:
+    err = payload.get("error") if isinstance(payload, dict) else {}
+    if not isinstance(err, dict):
+        err = {"message": str(err)}
+    code = str(err.get("code") or "")
+    if code == "GRT_ALL_LANES_FAILED":
+        kind = "overloaded_error"
+    elif code:
+        kind = "invalid_request_error"
+    else:
+        kind = str(err.get("type") or "api_error")
+    return {"type": "error", "error": {"type": kind, "message": str(err.get("message") or "request failed")}}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Entry point for ``gretong serve`` (kept here for embedding)."""
+    from .service import serve_forever
+
+    return serve_forever(argv)

@@ -1,0 +1,131 @@
+"""Persistent configuration (store/config.json) and helpers."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .paths import ensure_home, logs_dir, store_dir
+
+
+@dataclass
+class Combo:
+    name: str
+    models: list[str] = field(default_factory=list)
+    rotate: bool = True
+    sticky: int = 1
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "models": list(self.models),
+            "rotate": self.rotate,
+            "sticky": self.sticky,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Combo":
+        return cls(
+            name=str(data.get("name", "")),
+            models=[str(m) for m in data.get("models", [])],
+            rotate=bool(data.get("rotate", True)),
+            sticky=int(data.get("sticky", 1) or 1),
+        )
+
+
+@dataclass
+class Config:
+    port: int = 20218
+    farming_enabled: bool = True
+    caveman: str = "off"
+    rtk: bool = False
+    ponytail: str = "off"
+    models: list[str] = field(default_factory=list)
+    combos: list[Combo] = field(default_factory=list)
+
+    @classmethod
+    def path(cls) -> Path:
+        return store_dir() / "config.json"
+
+    @classmethod
+    def load(cls, create: bool = True) -> "Config":
+        ensure_home()
+        path = cls.path()
+        if not path.exists():
+            cfg = cls()
+            if create:
+                cfg.save()
+            return cfg
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            raw = {}
+        combos: list[Combo] = []
+        for item in raw.get("combos", []) or []:
+            if isinstance(item, dict) and item.get("name"):
+                combos.append(Combo.from_dict(item))
+        cfg = cls(
+            port=int(raw.get("port", 20218) or 20218),
+            farming_enabled=bool(raw.get("farming_enabled", True)),
+            caveman=str(raw.get("caveman", "off") or "off"),
+            rtk=bool(raw.get("rtk", False)),
+            ponytail=str(raw.get("ponytail", "off") or "off"),
+            models=[str(m) for m in raw.get("models", []) or []],
+            combos=combos,
+        )
+        return cfg
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "port": self.port,
+            "farming_enabled": self.farming_enabled,
+            "caveman": self.caveman,
+            "rtk": self.rtk,
+            "ponytail": self.ponytail,
+            "models": list(self.models),
+            "combos": [c.to_dict() for c in self.combos],
+        }
+
+    def save(self) -> None:
+        ensure_home()
+        path = self.path()
+        data = json.dumps(self.to_dict(), separators=(",", ":"), ensure_ascii=False)
+        fd, tmp = tempfile.mkstemp(prefix=".config-", suffix=".json", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(data)
+            os.replace(tmp, path)
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+    def combo(self, name: str) -> Combo | None:
+        for c in self.combos:
+            if c.name == name:
+                return c
+        return None
+
+
+def diag_log(event: str, klass: str = "none", status: int = 0,
+             latency_ms: int = 0, attempts: int = 1, fp: str | None = None) -> None:
+    """Append one diagnostic line to logs/diag-YYYY-MM-DD.log."""
+    ensure_home()
+    if fp is None:
+        fp = f"{(int(time.time() * 1000) ^ (hash(event) & 0xFFFFFF)) & 0xFFFFFF:06x}"
+    day = time.strftime("%Y-%m-%d")
+    line = (
+        f"event={event} class={klass} status={status} latency_ms={latency_ms} "
+        f"attempts={attempts} fp={fp}\n"
+    )
+    try:
+        with open(logs_dir() / f"diag-{day}.log", "a", encoding="utf-8") as fh:
+            fh.write(line)
+    except OSError:
+        pass

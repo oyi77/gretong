@@ -61,17 +61,37 @@ The same engine powers a standalone OpenAI-compatible relay
 The **farmer** (`src/gretong/farmer.py`) runs in the background while the
 gateway is up and the pool has fewer healthy accounts than the target (4):
 
-1. Probe an exit route (`https://api6.ipify.org`) from `GRETONG_PROXIES`,
-   `proxies.txt`, WARP wireproxy slots or direct.
-2. Open a disposable mailbox (fmail.men, mail.tm, mail.gw, guerrillamail,
-   optional `/api/v1` temp-mail provider).
-3. Launch Chrome/Edge/Brave headless (`--remote-debugging-port=0`) with a
-   per-slot profile and drive the Cloudflare dashboard sign-up page over CDP.
-4. Submit the form, wait for the confirmation e-mail, enter the code, then
-   create an API token with the **Workers AI Read/Write** permission groups
-   from the logged-in page.
-5. Confirm the new token answers `say ok` on a free model and store the
-   account in the encrypted pool.
+1. Probe an exit route from `GRETONG_PROXIES`, `proxies.txt`, WARP wireproxy
+   SOCKS5 slots or direct.  Each route is probed against a list of public IP
+   endpoints (`api.ipify.org`, `api64.ipify.org`, `ifconfig.me/ip`,
+   `checkip.amazonaws.com`, `ipv4.icanhazip.com`; override with
+   `GRETONG_PROBE_URLS`).  A failed probe only parks the non-direct route for a
+   cooldown; the direct connection is never parked.  When every non-direct
+   route is cooling, the rotate script (`warp/rotate.ps1` or
+   `GRETONG_ROTATE_SCRIPT`) is run for the route's port and the parked entry is
+   cleared before retrying.
+2. Open a disposable mailbox.  Providers are tried in order
+   `tempmailkey` → `guerrilla` → `fmail` → `mail.tm` → `mail.gw`
+   (`tempmailkey.com` is keyless and its `.com` domains are accepted by
+   Cloudflare), skipping providers/domains that are cooled; a refused domain is
+   cooled and the next domain is tried.
+3. Launch Chrome/Edge/Brave/Brave **headful** (set
+   `GRETONG_BROWSER_HEADLESS=1` for headless) with a throwaway per-run profile
+   (`browser/slot-N-<hex>`) so the Cloudflare sign-up never inherits an old
+   session.  The profile is deleted after the run, and Chrome is always killed
+   as a process tree.
+4. Drive the Cloudflare dashboard sign-up page over CDP with trusted input:
+   `Input.insertText` for the form, trusted mouse events for the Turnstile
+   widget and submit button.  A sign-up refusal (`429`/error body) burns the
+   acting route/network for the cooldown window.
+5. Open the Cloudflare verification e-mail, follow the verification link when
+   present, and call `PUT /api/v4/user/email-verification` with the token.
+   The result is confirmed with `GET /api/v4/user` (`email_verified`); if the
+   link was not enough the token is submitted directly, and as a last resort the
+   e-mail is resent once (`DELETE`) and a fresh message is awaited.
+6. Create an API token with the **Workers AI Read/Write** permission groups
+   from the logged-in page, confirm the token answers a tiny prompt on a free
+   model with retries, and store the account in the encrypted pool.
 
 Every step emits `evt-farm-*` diagnostic lines and never crashes the gateway.
 Failure classes (`Network`, `Unknown`), reasons (``no exit route answered a
@@ -98,7 +118,9 @@ One-line installers live in the repo root:
 * Windows: `install.cmd` (calls `install.ps1`)
 * Linux / macOS: `./install.sh`
 
-Optional SOCKS5 support for WARP routes: `pip install "gretong[socks]"`.
+SOCKS5 support for WARP routes (`aiohttp-socks`) is included in the core
+dependencies, so `pip install` already enables SOCKS5 routes; the historical
+`pip install "gretong[socks]"` extra remains as an alias.
 
 ## Usage
 
@@ -146,9 +168,11 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
   hard-coded: the builtin list is only an offline fallback.  The catalog
   refreshes on start, when stale (`III_MODELS_TTL`, default 1800 s) and from the
   background refresh loop every 60 s.
-* **Naming.** Public names are `@grt/iii/<id>` in `/v1/models`.  Requests also
-  accept `@grt/iii`, `iii/<id>`, `opencode/<id>`, `oc/<id>` and bare ids;
-  `#tag` suffixes are ignored.  The default model is
+* **Naming.** Public names are `@grt/iii/<id>` in the gateway's `/v1/models`.
+  The gateway only accepts `@grt/...` names (`@grt/iii/<id>`, `@grt/iii`, or
+  `@grt/<combo>`); `#tag` suffixes are ignored.  The standalone relay lists and
+  accepts the bare `<id>`, plus `iii/<id>`, `opencode/<id>`, `oc/<id>` and
+  fuzzy fallback for stale names.  The default model is
   `deepseek-v4.1-flash-free` (then `mimo-v2.6-flash-free`, `big-pickle`,
   `iceman-free`, otherwise the first live model); override it with
   `gretong iii set default_model <id>`.
@@ -257,6 +281,9 @@ answer `404` instead.  That compatibility fallback keeps older clients and
 unsynced combos working while the stored combo is updated.  Upstream rate limits
 keep the legacy contract: HTTP 429
 `{"error":{"message":"free usage limit reached or the upstream refused the request","type":"rate_limit_error","code":"rate_limit_exceeded",...}}`.
+The opencode free-tier quota is tied to the signed-in CLI profile, so when it is
+exhausted every route (direct and exits) reports the same limit; the engine cools
+the routes down and recovers automatically after the upstream reset window.
 
 `C:\opencode\relay.py` is now a thin launcher for this module: the service
 command (`python C:\opencode\relay.py --port 30200`) and the `III_CLI`,
@@ -318,7 +345,8 @@ Home defaults to `~/.gretong`; override with `GRETONG_HOME`.
 ├── proxies.txt            one proxy URL per line (http:// or socks5://)
 ├── rotate.ps1 / rotate.sh optional WARP rotation script
 ├── warp/                  wireproxy *.conf SOCKS5 slots
-├── browser/slot-N/        per-slot Chromium profiles
+├── browser/slot-0/        legacy production profile (not used by new farmer runs)
+│                          per-run profiles are temporary browser/slot-N-<hex>/ dirs
 ├── store/
 │   ├── config.json        port, farming_enabled, prompt modes, models, combos
 │   ├── catalog.json       {"@grt/<name>": {"slot": 1, "raw": "@cf/..."}}
@@ -353,7 +381,14 @@ outside the gretong home; `sync-nine-router` writes timestamped
 | `GRETONG_HOME` | home directory (default `~/.gretong`) |
 | `GRETONG_PROXIES` | comma-separated proxy URLs for farming (first priority) |
 | `GRETONG_BROWSER` | path to chrome / msedge / brave / chromium |
+| `GRETONG_BROWSER_HEADLESS` | set `1` to run the farmer browser headless (default: headful) |
+| `GRETONG_BROWSER_WINDOW_POS` | browser window position (default `80,80`) |
+| `GRETONG_BROWSER_WINDOW_SIZE` | browser window size (default `1280,1000`) |
 | `GRETONG_UA_VANILLA` | if set, use a regular Chrome UA string |
+| `GRETONG_UA_VERSION` | Chrome major version used in the optional UA override (default `131.0.0.0`) |
+| `GRETONG_PROBE_URLS` | comma-separated fallback IP probe URLs for farming |
+| `GRETONG_PROBE_ATTEMPTS` | token probe attempts per farmed account (default `3`) |
+| `GRETONG_PROBE_DELAY` | delay in seconds between token probe attempts (default `4`) |
 | `GRETONG_ROTATE_SCRIPT` | script run when all exit routes are cooling |
 | `GRETONG_UPSTREAM_BASE` | override `https://api.cloudflare.com/client/v4` |
 | `GRETONG_FARM_TARGET` | healthy accounts to keep (default `4`) |
@@ -423,10 +458,10 @@ What was recovered from the v1.0.3 binary and reproduced here:
   combos as `@grt/<combo>`; combos carry `rotate` + `sticky`.
 * Prompt compression modes (`caveman`, `rtk`, `ponytail`).
 * Farming pipeline: 4 slots, multi-lane temp mail (`/api/v1/*`, mail.tm,
-  `/v1/random`, guerrillamail ajax), CDP browser driving
+  `/v1/random`, guerrillamail ajax, tempmailkey), CDP browser driving
   `dash.cloudflare.com` sign-up with an injected `fetch`/XHR hook for
   `/api/v4/user*` and `/profile/api-tokens`, WARP wireproxy SOCKS5 slots,
-  `api6.ipify.org` exit probes, burn store, per-slot mail store, `evt-farm-*`
+  multi-endpoint IP probes, burn store, per-slot mail store, `evt-farm-*`
   diagnostics.
 * Upstream inference paths `/accounts/{id}/ai/v1/chat/completions` and
   `/public/inference/openai/v1/models` (the original assembles parts of the
@@ -437,10 +472,15 @@ Known differences / limits:
 
 * The legacy `pool.enc` format is not decrypted (unknown KDF/AEAD layout);
   it is preserved under a `.legacy-*` name and a fresh vault is used.
-* The browser sign-up flow is best-effort against a live anti-bot page and
-  Turnstile.  Success depends on the exit route, the mailbox domain and
-  Cloudflare's current sign-up UI.  The closed-source binary behaves the same
-  way; this repo does not bundle any bypass, solver or bypass credential.
+* The browser sign-up flow drives the live Cloudflare anti-bot page and
+  Turnstile with trusted CDP input.  It works when the exit route, the
+  mailbox domain, the installed Chrome version and Cloudflare's current
+  sign-up UI cooperate (tempmailkey `.com` domains and a headful browser are
+  the tested happy path), but it remains an arms race: a proxy that is down,
+  a domain refused by Cloudflare or a UI change can still make a round fail.
+  The closed-source binary behaves the same way; this repo does not bundle any
+  solver or bypass credential.  Failures are classified and parked/burned so
+  the next round can use another route/mailbox.
 * `update` prints the upgrade instructions instead of swapping the running
   binary in place.
 * The original TUI is replaced by a lightweight status panel.

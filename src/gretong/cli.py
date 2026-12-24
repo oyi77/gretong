@@ -85,16 +85,16 @@ def cmd_models(args: list[str]) -> int:
         from .farmer import refresh_catalog
         from .vault import Pool
 
+        import asyncio
+
         cf_ids: list[str] = []
         try:
-            cf_ids = refresh_catalog(Pool(), Catalog())
+            cf_ids = asyncio.run(refresh_catalog(Pool(), Catalog()))
         except Exception:
             cf_ids = []
         if cf_ids:
             print(f"catalog refreshed: {len(cf_ids)} model(s) reported upstream")
         try:
-            import asyncio
-
             from .iii import IiiCatalog
 
             iii_catalog = IiiCatalog()
@@ -337,7 +337,9 @@ def cmd_pool(args: list[str]) -> int:
         print("account removed")
         return 0
     if action == "refresh":
-        ids = refresh_catalog(pool, Catalog())
+        import asyncio
+
+        ids = asyncio.run(refresh_catalog(pool, Catalog()))
         if not ids:
             return _err("gretong: could not refresh the model catalog (add an account first)")
         print(f"catalog refreshed: {len(ids)} model(s)")

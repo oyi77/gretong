@@ -21,11 +21,13 @@ import asyncio
 import json
 import os
 import random
+import shutil
 import string
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from . import browser as br
 from .catalog import Catalog
@@ -47,6 +49,9 @@ API_USER = "/api/v4/user"
 API_ACCOUNTS = "/api/v4/accounts"
 API_TOKENS = "/api/v4/user/tokens"
 API_BOOTSTRAP = "/api/v4/system/bootstrap"
+API_EMAIL_VERIFY = "/api/v4/user/email-verification"
+API_MEMBERSHIPS = "/api/v4/memberships"
+API_USER_CREATE = "/api/v4/user/create"
 
 
 def _evt(event: str, **fields: Any) -> None:
@@ -161,19 +166,31 @@ class Farmer:
         browser: br.Browser | None = None
         email = inbox.address
         password = _random_password()
+        # Always use a throw-away profile: reusing a profile leaves the old
+        # Cloudflare session cookies in place, so /sign-up redirects straight
+        # to the previous account's home instead of showing the form.
+        profile = home_dir() / "browser" / f"slot-{slot_index}-{os.urandom(4).hex()}"
         try:
-            profile = home_dir() / "browser" / f"slot-{slot_index}"
-            browser = br.Browser(profile, proxy=route.url or None)
+            browser = br.Browser(profile, proxy=route.browser_proxy)
             try:
                 await browser.launch()
             except br.BrowserError as exc:
                 return self._diag_fail("Unknown", str(exc))
             page = await browser.new_page("about:blank")
             await page.navigate(br.SIGNUP_URL)
-            if not await page.wait_for("document.readyState === 'complete' && (document.querySelector('input[type=email], input[name=signup_email]'))", timeout=SIGNUP_TIMEOUT):
+            ready_js = (
+                "document.readyState === 'complete' && Boolean(document.querySelector("
+                "'[data-testid=signup-input-email], input[type=email], input[name=signup_email]'))"
+            )
+            if not await page.wait_for(ready_js, timeout=SIGNUP_TIMEOUT):
                 return self._diag_fail("Unknown", "sign-up form never appeared")
+            await asyncio.sleep(1.0)
             if not await br.fill_signup_form(page, email, password):
                 return self._diag_fail("Unknown", "sign-up form never appeared")
+            await asyncio.sleep(0.5)
+            # The sign-up page protects POST /api/v4/user/create with an
+            # interactive Turnstile; synthetic JS clicks do not clear it.
+            await br.solve_turnstile(page, attempts=4, timeout=10.0)
             started = time.time()
             await br.click_submit(page)
 
@@ -181,16 +198,30 @@ class Farmer:
             # to the verification-code step.  Wait for whichever happens first.
             created = await self._wait_signup(page, started)
             if created is False:
+                err = await self._inline_error(page) or await self._signup_error(page, started)
+                if err:
+                    self._burn_signup_route(route, err)
                 return self._diag_fail("Unknown", "verification was refused")
             if created is None:
                 # No API response captured; maybe the form showed an inline error.
-                err = await self._inline_error(page)
+                err = await self._inline_error(page) or await self._signup_error(page, started)
                 if err:
-                    self.egress.burn_store.burn_route(route, f"signup refused: {err}")
-                    _evt("evt-farm-burn", route=route.label)
+                    self._burn_signup_route(route, err)
                     return self._diag_fail("Unknown", "verification was refused")
                 if not await page.wait_for("document.querySelector('input[autocomplete=\"one-time-code\"], input[name=signup_verification_code], input[name*=code]')", timeout=15):
-                    return self._diag_fail("Unknown", "verification was refused")
+                    href = ""
+                    try:
+                        href = str(await page.evaluate("location.href") or "")
+                    except Exception:
+                        pass
+                    if not (href and "/sign-up" not in href and "dash.cloudflare.com" in href):
+                        return self._diag_fail("Unknown", "verification was refused")
+            else:
+                # Give the dashboard redirect a moment to settle.
+                await page.wait_for(
+                    "location.host.indexOf('dash.cloudflare.com') >= 0 && !location.pathname.match(/sign-up|login/)",
+                    timeout=30,
+                )
 
             # Confirmation mail
             try:
@@ -199,13 +230,10 @@ class Farmer:
                 MailStore(slot_index).quarantine(inbox.domain or inbox.provider.name)
                 return self._diag_fail("Unknown", "no confirmation mail arrived")
 
-            if code:
-                await br.fill_verification_code(page, code)
-            elif link:
-                await page.navigate(link)
-            if not await page.wait_for("location.host.indexOf('dash.cloudflare.com') >= 0 && !location.pathname.match(/sign-up|verify/)", timeout=45):
-                # Some flows stay on the same path while swapping the view.
-                await asyncio.sleep(2)
+            verified = await self._verify_email(page, code, link, email, password, mail, inbox)
+            if not verified:
+                _evt("evt-farm-verify-failed", email=mask_email(email))
+                return self._diag_fail("Unknown", "email verification did not complete")
 
             token_info = await self._create_token(page)
             if token_info is None:
@@ -239,34 +267,84 @@ class Farmer:
                     await browser.close()
                 except Exception:
                     pass
+            try:
+                shutil.rmtree(profile, ignore_errors=True)
+            except Exception:
+                pass
 
-    async def _wait_signup(self, page: br.Page, started: float) -> bool | None:
-        """Return True if signup succeeded, False if refused, None if no answer."""
-        deadline = time.monotonic() + 25
+    async def _wait_signup(self, page: br.Page, started: float, timeout: float = 30.0) -> bool | None:
+        """Return True if signup succeeded, False if refused, None if no answer.
+
+        Only the ``POST /api/v4/user/create`` response (or the dashboard
+        redirect it triggers) decides success/failure.  Earlier versions
+        treated any 403/429 from ``GET /api/v4/user`` as a refused signup,
+        which misclassified a normal unauthenticated probe.
+        """
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             for resp in list(page.responses):
-                if resp.at < started:
+                if resp.at < started - 0.05:
                     continue
-                url = resp.url
-                if any(part in url for part in ("/api/v4/user/create", "/api/v4/user", "/signup", "/api/v4/login", "/api/v4/system/bootstrap")):
-                    if resp.status in (403, 429):
-                        return False
-                    if resp.status >= 400:
-                        continue
-            # Turnstile token present and form submitted -> wait a bit more.
-            for item in await br.read_hook_responses(page, "/api/v4/user"):
-                if item.get("at", 0) / 1000.0 >= started - 1:
-                    status = int(item.get("status") or 0)
-                    if status in (403, 429):
-                        return False
-                    if 200 <= status < 300:
+                if API_USER_CREATE not in resp.url:
+                    continue
+                if 200 <= resp.status < 400:
+                    return True
+                if resp.status >= 400:
+                    return False
+            try:
+                for item in await br.read_hook_responses(page, API_USER_CREATE):
+                    if float(item.get("at", 0)) / 1000.0 >= started - 1.0:
+                        status = int(item.get("status") or 0)
+                        if 200 <= status < 400:
+                            return True
+                        if status >= 400:
+                            return False
+            except Exception:
+                pass
+            try:
+                href = str(await page.evaluate("location.href") or "")
+            except Exception:
+                href = ""
+            if href:
+                parts = urlsplit(href)
+                if parts.hostname == "dash.cloudflare.com":
+                    path = parts.path.rstrip("/")
+                    if path in ("", "/home") or path.endswith("/home") or "two-factor-interstitial" in href:
                         return True
+                    if path.endswith("/email-verification"):
+                        # Some alternate flows jump straight to the verify view.
+                        return True
+            try:
+                if bool(
+                    await page.evaluate(
+                        "Boolean(document.querySelector('input[autocomplete=\"one-time-code\"], input[name=signup_verification_code], input[name*=code]'))"
+                    )
+                ):
+                    return None
+            except Exception:
+                pass
             await asyncio.sleep(0.5)
-        if await page.wait_for("document.querySelector('input[autocomplete=\"one-time-code\"], input[name=signup_verification_code], input[name*=code]')", timeout=3):
-            return None
-        if await page.wait_for("document.querySelector('[role=alert], .error, [data-testid*=error]')", timeout=3):
-            return False
         return None
+
+    async def _signup_error(self, page: br.Page, started: float) -> str:
+        """Extract the API error text from the captured signup response."""
+        for resp in list(page.responses):
+            if resp.at < started - 0.05 or API_USER_CREATE not in resp.url or resp.status < 400:
+                continue
+            try:
+                data = json.loads(resp.body)
+            except Exception:
+                continue
+            errs = data.get("errors") if isinstance(data, dict) else None
+            if isinstance(errs, list) and errs and isinstance(errs[0], dict):
+                first = errs[0]
+                return f"{resp.status} code {first.get('code', '')} {first.get('message', '')}".strip()
+        return ""
+
+    def _burn_signup_route(self, route: Route, reason: str) -> None:
+        """Cool a route that Cloudflare refused; burn its network if proxied."""
+        self.egress.burn_store.burn_route(route, f"signup refused: {reason}", burn_network=not route.is_direct)
+        _evt("evt-farm-burn", route=route.label)
 
     async def _inline_error(self, page: br.Page) -> str:
         try:
@@ -275,18 +353,247 @@ class Farmer:
         except Exception:
             return ""
 
+    # --------------------------------------------------------- email verify
+    async def _email_verified(self, page: br.Page, timeout: float = 0.0) -> bool:
+        """Check ``GET /api/v4/user`` (``email_verified``) until timeout."""
+        script = r"""
+        (async () => {
+          try {
+            const r = await fetch('/api/v4/user', { credentials: 'include' });
+            const b = await r.json();
+            const u = (b && b.result) || {};
+            return JSON.stringify({ ok: r.ok, status: r.status, verified: Boolean(u.email_verified) });
+          } catch (e) {
+            return JSON.stringify({ ok: false, status: 0, verified: false, error: String(e) });
+          }
+        })()
+        """
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            try:
+                raw = await page.evaluate(script, timeout=20)
+                info = json.loads(raw) if isinstance(raw, str) else {}
+                if info.get("verified"):
+                    return True
+            except Exception:
+                pass
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(1.5)
+
+    async def _wait_email_verification_response(self, page: br.Page, started: float, timeout: float = 25.0) -> int:
+        """Wait for the frontend's PUT /api/v4/user/email-verification."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for resp in list(page.responses):
+                if resp.at >= started - 0.05 and API_EMAIL_VERIFY in resp.url and resp.status:
+                    return int(resp.status)
+            try:
+                for item in await br.read_hook_responses(page, API_EMAIL_VERIFY):
+                    if float(item.get("at", 0)) / 1000.0 >= started - 1.0:
+                        status = int(item.get("status") or 0)
+                        if status:
+                            return status
+            except Exception:
+                pass
+            await asyncio.sleep(0.5)
+        return 0
+
+    async def _put_email_verification(self, page: br.Page, token: str) -> int:
+        """Call PUT /api/v4/user/email-verification from the dashboard origin."""
+        script = r"""
+        (async (token) => {
+          const findKey = (obj, keys, depth) => {
+            if (!obj || typeof obj !== 'object' || depth > 6) return '';
+            for (const k of keys) {
+              if (typeof obj[k] === 'string' && obj[k]) return obj[k];
+            }
+            for (const v of Object.values(obj)) {
+              const found = findKey(v, keys, depth + 1);
+              if (found) return found;
+            }
+            return '';
+          };
+          let atok = '';
+          try {
+            const boot = await fetch('/api/v4/system/bootstrap', { credentials: 'include' }).then(r => r.json());
+            atok = findKey(boot, ['atok', 'x-atok', 'security_token'], 0);
+          } catch (e) {}
+          if (!atok) {
+            try { atok = localStorage.getItem('atok') || sessionStorage.getItem('atok') || ''; } catch (e) {}
+          }
+          const put = async (extra) => fetch('/api/v4/user/email-verification', {
+            method: 'PUT',
+            credentials: 'include',
+            headers: Object.assign({ 'content-type': 'application/json' }, extra || {}),
+            body: JSON.stringify({ token }),
+          });
+          let r = await put({});
+          if (!r.ok && r.status === 403) {
+            // Retry with the dashboard CSRF headers when the plain call is
+            // rejected; an empty x-atok header must not be sent.
+            const extra = { 'x-cross-site-security': 'dash' };
+            if (atok) extra['x-atok'] = atok;
+            r = await put(extra);
+            if (!r.ok && atok) r = await put({});
+          }
+          let body = null;
+          try { body = await r.json(); } catch (e) {}
+          return JSON.stringify({ status: r.status, ok: r.ok, hasAtok: Boolean(atok), body });
+        })(%s)
+        """ % json.dumps(token)
+        try:
+            raw = await page.evaluate(script, timeout=45)
+            info = json.loads(raw) if isinstance(raw, str) else {}
+            status = int(info.get("status") or 0)
+            if status:
+                _evt("evt-farm-verify-put", status=status, atok=int(bool(info.get("hasAtok"))))
+            return status
+        except Exception:
+            return 0
+
+    async def _resend_email_verification(self, page: br.Page) -> bool:
+        """Ask Cloudflare for a fresh verification mail."""
+        script = r"""
+        (async () => {
+          try {
+            const r = await fetch('/api/v4/user/email-verification', {
+              method: 'DELETE',
+              credentials: 'include',
+              headers: { 'content-type': 'application/json' },
+            });
+            let b = null; try { b = await r.json(); } catch (e) {}
+            return JSON.stringify({ status: r.status, ok: r.ok, body: b });
+          } catch (e) {
+            return JSON.stringify({ status: 0, ok: false });
+          }
+        })()
+        """
+        try:
+            raw = await page.evaluate(script, timeout=30)
+            info = json.loads(raw) if isinstance(raw, str) else {}
+            if info.get("ok"):
+                _evt("evt-farm-verify-resend", status=int(info.get("status") or 200))
+                return True
+        except Exception:
+            pass
+        return False
+
+    @staticmethod
+    def _token_from_link(link: str) -> str:
+        if not link:
+            return ""
+        try:
+            query = parse_qs(urlsplit(link).query)
+        except Exception:
+            return ""
+        for key in ("token", "code", "verification_code"):
+            values = query.get(key) or []
+            if values and values[0]:
+                return str(values[0])
+        return ""
+
+    async def _verify_email(
+        self,
+        page: br.Page,
+        code: str,
+        link: str,
+        email: str,
+        password: str,
+        mail: MailRouter,
+        inbox: Any,
+    ) -> bool:
+        """Redeem the confirmation mail and wait until email_verified=true.
+
+        The link page itself issues ``PUT /api/v4/user/email-verification``;
+        we capture that response, then fall back to a direct PUT from the page
+        context and one resend cycle with the fresh token.  A newly verified
+        account can take a few seconds to propagate, hence the polling.
+        """
+        if code and not link:
+            await br.fill_verification_code(page, code)
+        if link:
+            started = time.time()
+            await page.navigate(link)
+            # If the link lands on the login page, sign in again first.
+            await asyncio.sleep(2.0)
+            try:
+                href = str(await page.evaluate("location.href") or "")
+            except Exception:
+                href = ""
+            if "/login" in href:
+                await br.login(page, email, password)
+                started = time.time()
+                await page.navigate(link)
+            await self._wait_email_verification_response(page, started, timeout=25.0)
+            if await self._email_verified(page, timeout=12.0):
+                return True
+            token = self._token_from_link(link)
+            if token:
+                await self._put_email_verification(page, token)
+                if await self._email_verified(page, timeout=15.0):
+                    return True
+        elif code:
+            if await self._email_verified(page, timeout=10.0):
+                return True
+        # One resend cycle with a fresh token/email.
+        if await self._resend_email_verification(page):
+            try:
+                code2, link2 = await mail.wait_for_verification(
+                    inbox,
+                    timeout=min(MAIL_TIMEOUT, 90.0),
+                    ignore_links={link} if link else None,
+                )
+            except MailboxNoMail:
+                return False
+            if link2:
+                started = time.time()
+                await page.navigate(link2)
+                await self._wait_email_verification_response(page, started, timeout=20.0)
+                if await self._email_verified(page, timeout=12.0):
+                    return True
+                token2 = self._token_from_link(link2)
+                if token2:
+                    await self._put_email_verification(page, token2)
+                    if await self._email_verified(page, timeout=15.0):
+                        return True
+            elif code2:
+                await br.fill_verification_code(page, code2)
+                if await self._email_verified(page, timeout=12.0):
+                    return True
+        return await self._email_verified(page, timeout=3.0)
+
     async def _create_token(self, page: br.Page) -> tuple[str, str, str] | None:
         """Create a Workers AI API token from the logged-in dashboard page."""
         script = r"""
         (async () => {
+          const findKey = (obj, keys, depth) => {
+            if (!obj || typeof obj !== 'object' || depth > 6) return '';
+            for (const k of keys) {
+              if (typeof obj[k] === 'string' && obj[k]) return obj[k];
+            }
+            for (const v of Object.values(obj)) {
+              const found = findKey(v, keys, depth + 1);
+              if (found) return found;
+            }
+            return '';
+          };
           const headers = { 'content-type': 'application/json' };
           try {
-            for (const key of ['atok', 'x-atok', 'X-Atok']) {
-              const v = localStorage.getItem(key) || sessionStorage.getItem(key);
-              if (v) headers['x-atok'] = v;
-            }
+            const boot = await fetch('/api/v4/system/bootstrap', { credentials: 'include' }).then(r => r.json());
+            const atok = findKey(boot, ['atok', 'x-atok'], 0);
+            if (atok) headers['x-atok'] = atok;
           } catch (e) {}
+          if (!headers['x-atok']) {
+            try {
+              for (const key of ['atok', 'x-atok', 'X-Atok']) {
+                const v = localStorage.getItem(key) || sessionStorage.getItem(key);
+                if (v) headers['x-atok'] = v;
+              }
+            } catch (e) {}
+          }
           try { headers['x-atok'] = headers['x-atok'] || (document.cookie.match(/(?:^|; )atok=([^;]+)/) || [])[1] || ''; } catch (e) {}
+          if (!headers['x-atok']) delete headers['x-atok'];
           const j = async (url, init) => {
             const r = await fetch(url, Object.assign({ credentials: 'include', headers }, init || {}));
             let b = null; try { b = await r.json(); } catch (e) {}
@@ -295,9 +602,18 @@ class Farmer:
           const user = await j('/api/v4/user');
           const accounts = await j('/api/v4/accounts');
           const u = (user.body && user.body.result) || {};
-          const accs = ((accounts.body && accounts.body.result) || []);
+          let accs = ((accounts.body && accounts.body.result) || []);
+          if (!Array.isArray(accs)) accs = [];
+          if (!accs.length) {
+            const memberships = await j('/api/v4/memberships');
+            const rows = (memberships.body && memberships.body.result) || [];
+            if (Array.isArray(rows)) accs = rows.map(x => (x && x.account) || x).filter(Boolean);
+          }
           const acct = accs[0] || {};
           const accountId = accs.length === 1 ? accs[0].id : (acct.id || u.account_id || (u.accounts && u.accounts[0] && u.accounts[0].id) || '');
+          if (!accountId) {
+            return JSON.stringify({ accountId: '', email: u.email || '', emailVerified: Boolean(u.email_verified), token: '', tokenStatus: 0 });
+          }
           const policy = {
             effect: 'allow',
             resources: { ['com.cloudflare.api.account.' + accountId]: '*' },
@@ -308,11 +624,19 @@ class Farmer:
           };
           const name = 'gretong-' + Math.random().toString(16).slice(2, 10);
           let tok = await j('/api/v4/user/tokens', { method: 'POST', body: JSON.stringify({ name, policies: [policy] }) });
-          if (!tok.ok) {
+          if (!tok.ok && tok.status !== 400) {
             tok = await j('/api/v4/user/tokens', { method: 'POST', body: JSON.stringify({ name, policies: [policy], condition: {} }) });
           }
           const result = (tok.body && tok.body.result) || tok.body || {};
-          return JSON.stringify({ accountId, email: u.email || '', token: result.value || result.token || '', tokenStatus: tok.status });
+          const errs = (tok.body && tok.body.errors) || [];
+          return JSON.stringify({
+            accountId,
+            email: u.email || '',
+            emailVerified: Boolean(u.email_verified),
+            token: result.value || result.token || '',
+            tokenStatus: tok.status,
+            tokenError: (errs[0] && errs[0].message) || '',
+          });
         })()
         """
         deadline = time.monotonic() + 60
@@ -320,16 +644,28 @@ class Farmer:
             if await page.wait_for("location.host.indexOf('dash.cloudflare.com') >= 0 && !location.pathname.match(/sign-up|verify|login/)", timeout=10):
                 break
             await asyncio.sleep(1)
-        try:
-            raw = await page.evaluate(script, timeout=60)
-            info = json.loads(raw) if isinstance(raw, str) else {}
-        except Exception:
-            info = {}
-        token = str(info.get("token") or "")
-        account_id = str(info.get("accountId") or "")
-        email = str(info.get("email") or "")
-        if token and account_id:
-            return token, account_id, email
+        info: dict[str, Any] = {}
+        for attempt in range(3):
+            try:
+                raw = await page.evaluate(script, timeout=60)
+                info = json.loads(raw) if isinstance(raw, str) else {}
+            except Exception:
+                info = {}
+            token = str(info.get("token") or "")
+            account_id = str(info.get("accountId") or "")
+            email = str(info.get("email") or "")
+            if token and account_id:
+                return token, account_id, email
+            # 400 code 1211 = verification just happened and has not propagated.
+            status = int(info.get("tokenStatus") or 0)
+            err = str(info.get("tokenError") or "").lower()
+            if status == 400 and ("verify your email" in err or "verification" in err) and not info.get("emailVerified"):
+                # Without email_verified=true retrying cannot help.
+                break
+            if status in (400, 401, 403, 429) and attempt < 2:
+                await asyncio.sleep(4.0)
+                continue
+            break
         # Fall back to the page hooks in case the direct fetch was blocked.
         for item in await br.read_hook_responses(page, "/api/v4/user/tokens"):
             data = item.get("json") or {}
@@ -338,7 +674,7 @@ class Farmer:
             if value:
                 acct = await self._find_account_id(page)
                 if acct:
-                    return str(value), acct, email
+                    return str(value), acct, str(info.get("email") or "")
         return None
 
     async def _find_account_id(self, page: br.Page) -> str:
@@ -414,7 +750,16 @@ async def refresh_catalog(pool: Pool | None = None, catalog: Catalog | None = No
         accounts = pool.accounts()
         account = next((a for a in accounts if a.available()), None)
         if account is not None:
-            return await upstream.refresh_models(account)
-        return await upstream.refresh_models(None)
+            ids = await upstream.refresh_models(account)
+            if ids:
+                return ids
+        ids = await upstream.refresh_models(None)
+        if ids:
+            return ids
+    except Exception:
+        pass
+    try:
+        offers = catalog.seed()
+        return list(offers.keys())
     except Exception:
         return []

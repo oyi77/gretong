@@ -224,6 +224,13 @@ class Gateway:
                     await resp.write(chunk)
             except Exception:
                 pass
+            finally:
+                closer = getattr(result.chunks, "aclose", None)
+                if closer is not None:
+                    try:
+                        await closer()
+                    except Exception:
+                        pass
             await resp.write_eof()
             return resp
         return web.Response(text=_compact(result.data), content_type="application/json")
@@ -367,8 +374,9 @@ class Gateway:
                         "delta": {"type": "input_json_delta", "partial_json": piece},
                     })
 
+        chunks_iter: AsyncIterator[bytes] = result.chunks or _empty_iter()
         try:
-            async for chunk in result.chunks or _empty_iter():
+            async for chunk in chunks_iter:
                 buffer += chunk.decode("utf-8", "replace")
                 while "\n" in buffer:
                     line, buffer = buffer.split("\n", 1)
@@ -412,6 +420,13 @@ class Gateway:
                         output_tokens = int(usage["completion_tokens"])
         except Exception:
             pass
+        finally:
+            closer = getattr(chunks_iter, "aclose", None)
+            if closer is not None:
+                try:
+                    await closer()
+                except Exception:
+                    pass
         await close_text()
         await close_tools()
         if not had_block:

@@ -20,6 +20,7 @@ refused or quarantined::
 from __future__ import annotations
 
 import asyncio
+import html
 import json
 import os
 import re
@@ -123,28 +124,67 @@ class MailStore:
 _CODE_RE = re.compile(r"\b(\d{6})\b")
 _HEX_CODE_RE = re.compile(r"\b([0-9a-f]{6})\b", re.IGNORECASE)
 _LINK_RE = re.compile(r"https?://[^\s\"'<>]+")
+_VERIFY_WORDS = (
+    "email-verification",
+    "verify-email",
+    "email_verify",
+    "verify",
+    "confirm",
+    "verif",
+    "sign-up",
+    "signup",
+    "validation",
+    "activate",
+)
+_NOISE_WORDS = ("unsubscribe", "privacy", "terms", "twitter.com", "facebook.com", "linkedin.com")
+
+
+def _clean_mail_text(text: str) -> str:
+    body = html.unescape(text or "")
+    # Some JSON APIs escape slashes and ampersands; normalise both before
+    # looking for links.
+    body = body.replace("\\/", "/").replace("\\u0026", "&")
+    return body
 
 
 def extract_verification(text: str) -> tuple[str, str]:
-    """Return ``(code, link)`` found in a confirmation mail body."""
-    body = text or ""
+    """Return ``(code, link)`` found in a confirmation mail body.
+
+    A confirmation *link* wins over loose digits in the HTML: marketing mails
+    and timestamps often contain six-digit runs that are not codes.  The query
+    token is only returned as a code when it is short (<= 12 chars); long
+    URL-safe tokens stay part of the link.
+    """
+    body = _clean_mail_text(text)
     code = ""
     link = ""
+    candidates: list[tuple[int, str]] = []
+    for m in _LINK_RE.finditer(body):
+        raw = m.group(0).rstrip(".,);]")
+        head = raw.lower().split("?", 1)[0]
+        if any(word in head for word in _NOISE_WORDS):
+            continue
+        for rank, word in enumerate(_VERIFY_WORDS):
+            if word in head:
+                candidates.append((rank, raw))
+                break
+    if candidates:
+        candidates.sort(key=lambda item: item[0])
+        link = candidates[0][1]
+    if link:
+        q = re.search(r"(?:code|token|verification_code)=([A-Za-z0-9_-]{4,})", link)
+        if q and len(q.group(1)) <= 12:
+            code = q.group(1)
+        return code, link
     for m in _CODE_RE.finditer(body):
-        code = m.group(1)
+        value = m.group(1)
+        if set(value) == {"0"}:
+            continue
+        code = value
         break
     if not code:
-        for m in _LINK_RE.finditer(body):
-            if any(k in m.group(0).lower() for k in ("verify", "confirm", "sign-up", "signup", "validation", "activate")):
-                link = m.group(0).rstrip(".,);]")
-                break
-    if not code and link:
-        q = re.search(r"(?:code|token|verification_code)=([A-Za-z0-9_-]{4,})", link)
-        if q:
-            code = q.group(1)
-    if not code and not link:
         m = _HEX_CODE_RE.search(body)
-        if m:
+        if m and set(m.group(1).lower()) != {"0"}:
             code = m.group(1)
     return code, link
 
@@ -361,6 +401,71 @@ class GuerrillaMailProvider(Provider):
         return out
 
 
+class TempmailKeyProvider(Provider):
+    """tempmailkey.com — keyless JSON inboxes with wait support."""
+
+    name = "tempmailkey"
+    base = "https://tempmailkey.com/api/v1"
+
+    async def domains(self, session: aiohttp.ClientSession) -> list[str]:
+        try:
+            async with session.get(f"{self.base}/domains", headers=_headers()) as r:
+                if r.status >= 400:
+                    return []
+                body = await r.json(content_type=None)
+        except Exception:
+            return []
+        items = body.get("domains", []) if isinstance(body, dict) else []
+        return [str(d) for d in items if isinstance(d, str) and d]
+
+    async def create(self, session: aiohttp.ClientSession, domain: str | None = None) -> Inbox:
+        payload = {"domain": domain} if domain else {}
+        headers = _headers({"Content-Type": "application/json"})
+        async with session.post(f"{self.base}/inbox", json=payload, headers=headers) as r:
+            if r.status == 400 and domain:
+                raise MailboxRefused(f"{self.name} refused domain {domain}")
+            if r.status == 429:
+                raise MailboxRefused(f"{self.name} rate limited")
+            if r.status >= 400:
+                raise MailboxRefused(f"{self.name} answered {r.status}")
+            body = await r.json(content_type=None)
+        if not isinstance(body, dict) or not body.get("address") or not body.get("key"):
+            raise MailboxRefused(f"{self.name} returned no address")
+        address = str(body["address"])
+        return Inbox(address=address, provider=self, handle={"key": str(body["key"])}, domain=str(body.get("domain") or address.split("@")[-1]))
+
+    async def messages(self, session: aiohttp.ClientSession, inbox: Inbox) -> list[str]:
+        headers = _headers({"Authorization": f"Bearer {inbox.handle.get('key', '')}"})
+        async with session.get(f"{self.base}/inbox", headers=headers) as r:
+            if r.status >= 400:
+                return []
+            body = await r.json(content_type=None)
+        rows = body.get("messages", []) if isinstance(body, dict) else []
+        out: list[str] = []
+        for item in rows if isinstance(rows, list) else []:
+            mid = item.get("id") if isinstance(item, dict) else None
+            if not mid:
+                continue
+            try:
+                async with session.get(f"{self.base}/messages/{mid}", headers=headers) as r:
+                    if r.status >= 400:
+                        continue
+                    full = await r.json(content_type=None)
+            except Exception:
+                continue
+            if isinstance(full, dict):
+                out.append(
+                    _flatten([
+                        full.get("subject"),
+                        full.get("text"),
+                        full.get("html"),
+                        full.get("verify_link"),
+                        full.get("code"),
+                    ])
+                )
+        return out
+
+
 class TempApiProvider(Provider):
     """Generic ``/api/v1`` mailbox lane.
 
@@ -437,7 +542,9 @@ class TempApiProvider(Provider):
 
 
 # ------------------------------------------------------------------ service
-PROVIDER_ORDER = ("fmail", "mailtm", "mailgw", "guerrilla")
+# tempmailkey offers custom-looking .com/.xyz domains that Cloudflare accepts;
+# Guerrilla is a reliable fallback; fmail/mail.tm/mail.gw are best-effort.
+PROVIDER_ORDER = ("tempmailkey", "guerrilla", "fmail", "mailtm", "mailgw")
 
 
 class MailRouter:
@@ -446,7 +553,7 @@ class MailRouter:
     def __init__(self, store: MailStore, providers: list[Provider] | None = None, timeout_s: float = 30.0) -> None:
         self.store = store
         if providers is None:
-            providers = [FmailProvider(), MailTmProvider("mailtm", "https://api.mail.tm"), MailTmProvider("mailgw", "https://api.mail.gw"), GuerrillaMailProvider()]
+            providers = [TempmailKeyProvider(), GuerrillaMailProvider(), FmailProvider(), MailTmProvider("mailtm", "https://api.mail.tm"), MailTmProvider("mailgw", "https://api.mail.gw")]
             extra = os.environ.get("GRETONG_MAIL_EXTRA", "").strip()
             if extra:
                 for base in extra.split(","):
@@ -464,8 +571,15 @@ class MailRouter:
             errors: list[str] = []
             ordered = self.providers[self._order % len(self.providers):] + self.providers[: self._order % len(self.providers)]
             for provider in ordered:
+                if not self.store.available(provider.name):
+                    errors.append(f"{provider.name}: cooled")
+                    continue
                 try:
-                    domains = [d for d in await provider.domains(session) if self.store.available(d)]
+                    raw_domains = await provider.domains(session)
+                    domains = [d for d in raw_domains if self.store.available(d)]
+                    if raw_domains and not domains:
+                        errors.append(f"{provider.name}: all domains cooled")
+                        continue
                     if domains:
                         self.store.remember_domains(domains)
                         for domain in domains[:3]:
@@ -489,10 +603,22 @@ class MailRouter:
                     continue
         raise MailboxError("every mailbox lane refused the request (" + "; ".join(errors[-3:]) + ")")
 
-    async def wait_for_verification(self, inbox: Inbox, timeout: float = 120.0, poll: float = 4.0) -> tuple[str, str]:
-        """Poll ``inbox`` until a confirmation code or link shows up."""
+    async def wait_for_verification(
+        self,
+        inbox: Inbox,
+        timeout: float = 120.0,
+        poll: float = 4.0,
+        ignore_links: set[str] | None = None,
+        ignore_bodies: set[str] | None = None,
+    ) -> tuple[str, str]:
+        """Poll ``inbox`` until a confirmation code or link shows up.
+
+        ``ignore_links`` / ``ignore_bodies`` let a caller wait for a *fresh*
+        mail after requesting a resend without re-reading the previous one.
+        """
         deadline = time.monotonic() + timeout
-        seen: set[str] = set()
+        seen: set[str] = set(ignore_bodies or ())
+        skip_links = set(ignore_links or ())
         async with aiohttp.ClientSession(timeout=self.timeout) as session:
             while time.monotonic() < deadline:
                 try:
@@ -504,6 +630,8 @@ class MailRouter:
                         continue
                     seen.add(body)
                     code, link = extract_verification(body)
+                    if link and link in skip_links:
+                        continue
                     if code or link:
                         return code, link
                 await asyncio.sleep(poll)

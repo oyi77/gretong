@@ -8,11 +8,12 @@ Routes come from, in order:
    a ``[socks5] BindAddress`` entry, typically ``127.0.0.1:25344`` ...)
 4. the direct connection, always last.
 
-A route that fails a probe (``https://api6.ipify.org``) or gets the site's
-"refused every exit route" response is parked for a cooldown window.  When all
-non-direct routes are cooling down the configured rotate script
-(``GRETONG_ROTATE_SCRIPT`` or ``warp/rotate.ps1``) is invoked once to ask for
-fresh WARP endpoints.  Networks that were already burned are skipped.
+A route that fails an egress probe (``https://api.ipify.org`` with fallbacks)
+is parked for a cooldown window; the direct connection is never parked for a
+probe failure.  Networks that were already burned are skipped.  When every
+usable non-direct route is cooling down the configured rotate script
+(``GRETONG_ROTATE_SCRIPT`` or ``warp/rotate.ps1``) is invoked to ask for fresh
+WARP endpoints, then the rotated route is cleared and probed again.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlsplit
@@ -36,7 +37,14 @@ from . import __version__
 from .paths import ensure_home, home_dir, proxies_file, store_dir, warp_dir
 
 USER_AGENT = f"gretong/{__version__}"
-PROBE_URL = "https://api6.ipify.org"
+PROBE_URLS = [
+    "https://api.ipify.org",
+    "https://api64.ipify.org",
+    "https://ifconfig.me/ip",
+    "https://checkip.amazonaws.com",
+    "https://ipv4.icanhazip.com",
+]
+PROBE_URL = PROBE_URLS[0]
 ROUTE_COOLDOWN_S = 180.0
 NETWORK_COOLDOWN_S = 6 * 3600.0
 
@@ -44,6 +52,54 @@ try:  # optional dependency for SOCKS5 routes
     from aiohttp_socks import ProxyConnector as _ProxyConnector  # type: ignore
 except Exception:  # pragma: no cover - optional
     _ProxyConnector = None
+
+
+def normalize_proxy_url(url: str) -> str:
+    """Return a proxy URL accepted by aiohttp-socks and Chrome.
+
+    ``socks5h://`` (remote DNS) is normalised to ``socks5://``: aiohttp-socks
+    enables remote resolution with ``rdns=True`` and Chromium always resolves
+    hostnames through SOCKS5.  ``socks4a://`` is similarly folded into
+    ``socks4://``.
+    """
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    if "://" not in raw:
+        raw = "http://" + raw
+    parts = urlsplit(raw)
+    scheme = parts.scheme.lower()
+    if scheme in ("socks5h", "socks5", "socks"):
+        scheme = "socks5"
+    elif scheme in ("socks4a", "socks4"):
+        scheme = "socks4"
+    elif scheme in ("https", "http"):
+        scheme = "http"
+    host = parts.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    auth = ""
+    if parts.username:
+        auth = parts.username
+        if parts.password:
+            auth += ":" + parts.password
+        auth += "@"
+    netloc = auth + host
+    if parts.port:
+        netloc += f":{parts.port}"
+    path = parts.path or ""
+    query = f"?{parts.query}" if parts.query else ""
+    return f"{scheme}://{netloc}{path}{query}"
+
+
+def _proxy_endpoint(raw: str) -> tuple[str, str, int]:
+    normalized = normalize_proxy_url(raw)
+    if not normalized:
+        return ("direct", "", 0)
+    parts = urlsplit(normalized)
+    scheme = parts.scheme.lower()
+    kind = "socks5" if scheme.startswith("socks5") else ("socks4" if scheme.startswith("socks4") else "http")
+    return (kind, (parts.hostname or "").lower(), int(parts.port or 0))
 
 
 @dataclass
@@ -59,15 +115,38 @@ class Route:
     def is_direct(self) -> bool:
         return not self.url
 
+    @property
+    def port(self) -> int:
+        if self.is_direct:
+            return 0
+        try:
+            return int(urlsplit(self.url).port or 0)
+        except Exception:
+            return 0
+
+    @property
+    def endpoint(self) -> tuple[str, str, int]:
+        if self.is_direct:
+            return ("direct", "", 0)
+        return _proxy_endpoint(self.url)
+
+    @property
+    def browser_proxy(self) -> str | None:
+        """Proxy URL for Chrome (``None`` for the direct route)."""
+        return normalize_proxy_url(self.url) if not self.is_direct else None
+
     def to_dict(self) -> dict[str, Any]:
         return {"url": self.url, "kind": self.kind, "label": self.label, "cooling_until": self.cooling_until, "last_error": self.last_error, "ip": self.ip}
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "Route":
+        url = str(raw.get("url") or "")
+        if url:
+            url = normalize_proxy_url(url)
         return cls(
-            url=str(raw.get("url") or ""),
-            kind=str(raw.get("kind") or ("direct" if not raw.get("url") else "http")),
-            label=str(raw.get("label") or raw.get("url") or "direct"),
+            url=url,
+            kind=str(raw.get("kind") or ("direct" if not url else ("socks5" if url.startswith("socks5") else "http"))),
+            label=str(raw.get("label") or url or "direct"),
             cooling_until=float(raw.get("cooling_until") or 0.0),
             last_error=str(raw.get("last_error") or ""),
             ip=str(raw.get("ip") or ""),
@@ -79,19 +158,13 @@ class Route:
 
 
 def parse_proxy(url: str) -> Route:
-    raw = url.strip()
+    raw = (url or "").strip()
     if not raw:
         return Route()
-    if "://" not in raw:
-        raw = "http://" + raw
-    scheme = urlsplit(raw).scheme.lower()
-    if scheme.startswith("socks5"):
-        kind = "socks5"
-    elif scheme.startswith("socks"):
-        kind = "socks4"
-    else:
-        kind = "http"
-    return Route(url=raw, kind=kind, label=f"{kind}://{urlsplit(raw).hostname}:{urlsplit(raw).port or ''}".rstrip(":"))
+    normalized = normalize_proxy_url(raw)
+    kind, host, port = _proxy_endpoint(normalized)
+    label = f"{kind}://{host}:{port}" if port else f"{kind}://{host}"
+    return Route(url=normalized, kind=kind, label=label)
 
 
 class BurnStore:
@@ -112,8 +185,22 @@ class BurnStore:
             return base
         if isinstance(raw, dict):
             for key in base:
-                if isinstance(raw.get(key), dict):
-                    base[key] = raw[key]
+                value = raw.get(key)
+                if isinstance(value, dict):
+                    base[key] = value
+        # Normalise legacy v3 entries where the value is a bare expiry epoch or
+        # a plain string (old ``observed`` mapped slot -> ip).
+        for ip, value in list(base["networks"].items()):
+            if isinstance(value, (int, float)):
+                base["networks"][ip] = {"until": float(value), "reason": "legacy burn", "at": 0.0}
+            elif isinstance(value, str):
+                base["networks"][ip] = {"until": 0.0, "reason": value, "at": 0.0}
+        for label, value in list(base["routes"].items()):
+            if isinstance(value, (int, float)):
+                base["routes"][label] = {"until": float(value), "reason": "legacy burn", "at": 0.0}
+        for key, value in list(base["observed"].items()):
+            if isinstance(value, str):
+                base["observed"][key] = {"ip": value, "at": 0.0}
         return base
 
     def save(self, data: dict[str, Any]) -> None:
@@ -136,13 +223,38 @@ class BurnStore:
         data["observed"][route.ip] = {"route": route.label, "at": time.time()}
         self.save(data)
 
-    def burn_route(self, route: Route, reason: str, seconds: float = ROUTE_COOLDOWN_S) -> None:
+    def burn_route(self, route: Route, reason: str, seconds: float = ROUTE_COOLDOWN_S, burn_network: bool = True) -> None:
         data = self.load()
         now = time.time()
         data["routes"][route.label] = {"until": now + seconds, "reason": reason[:300], "at": now}
-        if route.ip:
+        if burn_network and route.ip:
             data["networks"][route.ip] = {"until": now + NETWORK_COOLDOWN_S, "reason": reason[:300], "at": now}
         self.save(data)
+
+    def park_route(self, route: Route, reason: str, seconds: float = ROUTE_COOLDOWN_S) -> None:
+        """Temporarily cool a route without marking its network burned."""
+        if route.is_direct:
+            return
+        data = self.load()
+        now = time.time()
+        data["routes"][route.label] = {"until": now + seconds, "reason": reason[:300], "at": now}
+        self.save(data)
+
+    def clear_route(self, route: Route) -> None:
+        """Remove a parked/burned route entry (used after WARP rotation)."""
+        data = self.load()
+        changed = False
+        if route.label in data["routes"]:
+            del data["routes"][route.label]
+            changed = True
+        port = route.port
+        if port:
+            endpoints = {f"{route.kind}://{route.endpoint[1]}:{port}"}
+            for label in [k for k in data["routes"] if k in endpoints]:
+                del data["routes"][label]
+                changed = True
+        if changed:
+            self.save(data)
 
     def route_burned(self, route: Route, now: float | None = None) -> bool:
         now = time.time() if now is None else now
@@ -150,16 +262,26 @@ class BurnStore:
         entry = data["routes"].get(route.label)
         if isinstance(entry, dict) and float(entry.get("until", 0) or 0) > now:
             return True
+        if isinstance(entry, (int, float)) and float(entry) > now:
+            return True
         if route.ip:
             net = data["networks"].get(route.ip)
             if isinstance(net, dict) and float(net.get("until", 0) or 0) > now:
                 return True
+            if isinstance(net, (int, float)) and float(net) > now:
+                return True
         return False
 
     def network_burned(self, ip: str, now: float | None = None) -> bool:
+        if not ip:
+            return False
         now = time.time() if now is None else now
         entry = self.load()["networks"].get(ip)
-        return isinstance(entry, dict) and float(entry.get("until", 0) or 0) > now
+        if isinstance(entry, dict):
+            return float(entry.get("until", 0) or 0) > now
+        if isinstance(entry, (int, float)):
+            return float(entry) > now
+        return False
 
     def prune(self) -> None:
         now = time.time()
@@ -213,9 +335,11 @@ class Egress:
     def load_routes(self) -> list[Route]:
         if self._explicit is not None:
             routes = [Route.from_dict(r.to_dict()) for r in self._explicit]
-            if not any(r.is_direct for r in routes):
-                routes.append(Route())
-            return routes
+            if any(r.is_direct for r in routes):
+                routes = [r for r in routes if not r.is_direct]
+            unique = _dedupe_routes(routes)
+            unique.append(Route())
+            return unique
         routes: list[Route] = []
         env = os.environ.get("GRETONG_PROXIES", "").strip()
         if env:
@@ -232,13 +356,7 @@ class Egress:
             except OSError:
                 pass
         routes.extend(_warp_routes())
-        # De-duplicate by label while keeping order.
-        seen: set[str] = set()
-        unique: list[Route] = []
-        for route in routes:
-            if route.label not in seen:
-                seen.add(route.label)
-                unique.append(route)
+        unique = _dedupe_routes(routes)
         unique.append(Route())
         return unique
 
@@ -259,44 +377,64 @@ class Egress:
             return Route()
         return routes[index % len(routes)]
 
+    def probe_urls(self) -> list[str]:
+        raw = os.environ.get("GRETONG_PROBE_URLS", "").strip()
+        if raw:
+            urls = [u.strip() for u in raw.split(",") if u.strip()]
+            if urls:
+                return urls
+        return list(PROBE_URLS)
+
     def session(self, route: Route, timeout: aiohttp.ClientTimeout | None = None) -> aiohttp.ClientSession:
         """Create an aiohttp session bound to ``route`` when possible."""
         timeout = timeout or aiohttp.ClientTimeout(total=60, connect=15)
         if route.is_direct:
             return aiohttp.ClientSession(timeout=timeout)
-        if route.kind == "http":
-            return aiohttp.ClientSession(timeout=timeout, proxy=route.url, proxy_headers={"User-Agent": USER_AGENT})
-        if route.kind.startswith("socks"):
+        url = normalize_proxy_url(route.url)
+        kind = route.kind
+        if url.startswith("socks"):
+            kind = "socks5" if url.startswith("socks5") else "socks4"
+        elif url.startswith("http"):
+            kind = "http"
+        if kind == "http":
+            return aiohttp.ClientSession(timeout=timeout, proxy=url, proxy_headers={"User-Agent": USER_AGENT})
+        if kind.startswith("socks"):
             if _ProxyConnector is None:
                 raise RuntimeError("SOCKS routes need the optional 'aiohttp-socks' package")
-            return aiohttp.ClientSession(timeout=timeout, connector=_ProxyConnector.from_url(route.url))
-        return aiohttp.ClientSession(timeout=timeout, proxy=route.url)
+            return aiohttp.ClientSession(timeout=timeout, connector=_ProxyConnector.from_url(url, rdns=True))
+        return aiohttp.ClientSession(timeout=timeout, proxy=url)
 
     async def probe(self, route: Route, timeout_s: float = 12.0) -> tuple[bool, str]:
-        """Ask api6.ipify.org which IP the route exits from."""
+        """Ask an IP echo service which address ``route`` exits from."""
         self.stats["probes"] += 1
         timeout = aiohttp.ClientTimeout(total=timeout_s, connect=8)
+        ip = ""
+        last_error = ""
         try:
             async with self.session(route, timeout) as session:
-                async with session.get(PROBE_URL, headers={"User-Agent": USER_AGENT, "Accept": "application/json"}) as resp:
-                    if resp.status >= 400:
-                        raise RuntimeError(f"probe answered {resp.status}")
-                    text = (await resp.text()).strip()
+                for url in self.probe_urls():
+                    try:
+                        async with session.get(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json, text/plain"}) as resp:
+                            if resp.status >= 400:
+                                last_error = f"probe answered {resp.status}"
+                                continue
+                            text = (await resp.text()).strip()
+                    except Exception as exc:
+                        last_error = str(exc)[:200]
+                        continue
+                    ip = _parse_probe_ip(text)
+                    if ip:
+                        break
+                    last_error = "probe returned no address"
         except Exception as exc:
-            self.stats["probe_failures"] += 1
-            route.last_error = str(exc)[:200]
-            self.burn_store.burn_route(route, f"probe failed: {route.last_error}")
-            return False, ""
-        ip = text.split()[0] if text.split() else ""
-        if not _looks_like_ip(ip) and "{" in text:
-            try:
-                ip = str(json.loads(text).get("ip", ""))
-            except Exception:
-                pass
+            last_error = str(exc)[:200]
         if not ip:
             self.stats["probe_failures"] += 1
-            route.last_error = "probe returned no address"
-            self.burn_store.burn_route(route, route.last_error)
+            route.last_error = (last_error or "probe failed")[:200]
+            if not route.is_direct:
+                # A probe failure only parks the local route: the exit network
+                # may still be healthy, so do not burn its IP for 6 hours.
+                self.burn_store.park_route(route, f"probe failed: {route.last_error}")
             return False, ""
         route.ip = ip
         self.burn_store.observe(route)
@@ -312,43 +450,113 @@ class Egress:
                 return candidate
         return None
 
-    async def rotate(self) -> bool:
+    async def rotate(self, target: Route | None = None) -> bool:
         script = self.rotate_script()
         if script is None:
+            return False
+        if target is None or target.is_direct or not target.port:
+            target = next((r for r in self.load_routes() if not r.is_direct), None)
+        if script.suffix.lower() == ".ps1" and (target is None or target.is_direct or not target.port):
             return False
         async with self._rotate_lock:
             if time.time() - self._last_rotate < 5.0:
                 return False
             self._last_rotate = time.time()
             self.stats["rotations"] += 1
+            argv = _script_argv(script, target)
             try:
-                proc = await asyncio.create_subprocess_exec(*_script_argv(script), stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                proc = await asyncio.create_subprocess_exec(*argv, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
                 await asyncio.wait_for(proc.wait(), timeout=90)
-                return proc.returncode == 0
+                ok = proc.returncode == 0
             except Exception:
-                return False
+                ok = False
+            if ok and target is not None and not target.is_direct:
+                self.burn_store.clear_route(target)
+                target.cooling_until = 0.0
+                target.last_error = ""
+            return ok
 
     async def ensure_route(self) -> Route | None:
         """Return a usable route, probing candidates and rotating if needed."""
+        failed_non_direct: list[Route] = []
         for route in self.available_routes():
             ok, _ip = await self.probe(route)
-            if ok:
-                return route
-        if await self.rotate():
+            if not ok:
+                if not route.is_direct:
+                    failed_non_direct.append(route)
+                continue
+            if route.ip and self.burn_store.network_burned(route.ip):
+                if not route.is_direct:
+                    self.burn_store.park_route(route, "exit network already burned")
+                    failed_non_direct.append(route)
+                continue
+            return route
+        target = failed_non_direct[0] if failed_non_direct else None
+        if await self.rotate(target):
+            cleared = target
             for route in self.available_routes():
+                if cleared is not None and route.label == cleared.label:
+                    route.cooling_until = 0.0
                 ok, _ip = await self.probe(route)
-                if ok:
-                    return route
+                if not ok:
+                    continue
+                if route.ip and self.burn_store.network_burned(route.ip):
+                    if not route.is_direct:
+                        self.burn_store.park_route(route, "exit network already burned")
+                    continue
+                return route
         return None
 
 
-def _script_argv(script: Path) -> list[str]:
+def _dedupe_routes(routes: Iterable[Route]) -> list[Route]:
+    """Deduplicate routes by endpoint (kind, host, port), keeping order."""
+    seen: set[tuple[str, str, int]] = set()
+    unique: list[Route] = []
+    for route in routes:
+        if route.is_direct:
+            continue
+        endpoint = route.endpoint
+        if endpoint in seen:
+            continue
+        seen.add(endpoint)
+        unique.append(route)
+    return unique
+
+
+def _script_argv(script: Path, target: Route | None = None) -> list[str]:
     suffix = script.suffix.lower()
     if suffix == ".ps1":
-        return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
+        argv = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
+        if target is not None and not target.is_direct and target.port:
+            argv += ["-PortArg", str(target.port)]
+            if target.ip:
+                argv += ["-BurnedArg", target.ip]
+        return argv
     if suffix == ".py":
-        return [sys.executable, str(script)]
-    return [str(script)]
+        argv = [sys.executable, str(script)]
+        if target is not None and not target.is_direct and target.port:
+            argv += [str(target.port)]
+        return argv
+    argv = [str(script)]
+    if target is not None and not target.is_direct and target.port:
+        argv += [str(target.port)]
+    return argv
+
+
+def _parse_probe_ip(text: str) -> str:
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    if "{" in raw:
+        try:
+            data = json.loads(raw)
+            ip = str(data.get("ip", "")).strip()
+            if _looks_like_ip(ip):
+                return ip
+        except Exception:
+            pass
+    ip = raw.split()[0] if raw.split() else ""
+    return ip if _looks_like_ip(ip) else ""
 
 
 def _looks_like_ip(value: str) -> bool:

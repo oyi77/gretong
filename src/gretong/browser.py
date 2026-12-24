@@ -8,10 +8,11 @@ talks to it exclusively through the CDP websocket:
     Page.enable, Runtime.enable, Network.enable
     Page.navigate, Runtime.evaluate, Network.getResponseBody, ...
 
-No Selenium/Playwright dependency is required.  The launch flags and the
-stealth init script mirror what the closed-source binary uses (headless=new,
-disable-blink-features=AutomationControlled, navigator.webdriver stub, and a
-``fetch``/XHR hook that records dashboard API traffic).
+No Selenium/Playwright dependency is required.  Chromium runs headful by
+default because Cloudflare's challenge widgets never clear in
+``--headless=new``; set ``GRETONG_BROWSER_HEADLESS=1`` to opt into headless.
+The stealth init script disables ``AutomationControlled`` / navigator.webdriver
+and records dashboard API traffic via a ``fetch``/XHR hook.
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
@@ -34,9 +36,7 @@ from . import __version__
 USER_AGENT = f"gretong/{__version__}"
 
 LAUNCH_FLAGS = [
-    "--headless=new",
     "--disable-blink-features=AutomationControlled",
-    "--window-size=1280,900",
     "--disable-field-trial-config",
     "--disable-background-networking",
     "--disable-background-timer-throttling",
@@ -174,6 +174,24 @@ def find_browser() -> Path | None:
         if c.exists():
             return c
     return None
+
+
+def _headless_enabled() -> bool:
+    return os.environ.get("GRETONG_BROWSER_HEADLESS", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _normalize_proxy(proxy: str | None) -> str | None:
+    raw = (proxy or "").strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = "http://" + raw
+    lower = raw.lower()
+    if lower.startswith("socks5h://") or lower.startswith("socks://"):
+        raw = "socks5://" + raw.split("://", 1)[1]
+    elif lower.startswith("socks4a://"):
+        raw = "socks4://" + raw.split("://", 1)[1]
+    return raw
 
 
 def vanilla_ua(chrome_version: str = "131.0.0.0", platform: str | None = None) -> str:
@@ -410,11 +428,19 @@ class Browser:
             self._tmp_profile = tmp_root / f"grt-prof-{os.urandom(4).hex()}"
             profile = self._tmp_profile
         profile.mkdir(parents=True, exist_ok=True)
-        cmd = [str(self.executable), *LAUNCH_FLAGS, "--remote-debugging-port=0", f"--user-data-dir={profile}"]
-        if self.proxy:
-            cmd.append(f"--proxy-server={self.proxy}")
-        if os.environ.get("GRETONG_UA_VANILLA"):
-            cmd.append(f"--user-agent={vanilla_ua()}")
+        cmd = [str(self.executable), *LAUNCH_FLAGS]
+        if _headless_enabled():
+            cmd.append("--headless=new")
+        pos = os.environ.get("GRETONG_BROWSER_WINDOW_POS", "80,80").strip() or "80,80"
+        size = os.environ.get("GRETONG_BROWSER_WINDOW_SIZE", "1280,1000").strip() or "1280,1000"
+        cmd += [f"--window-position={pos}", f"--window-size={size}", "--remote-debugging-port=0", f"--user-data-dir={profile}"]
+        proxy = _normalize_proxy(self.proxy)
+        if proxy:
+            cmd.append(f"--proxy-server={proxy}")
+        ua_flag = os.environ.get("GRETONG_UA_VANILLA", "").strip().lower()
+        if ua_flag and ua_flag not in ("0", "false", "no", "off"):
+            version = os.environ.get("GRETONG_UA_VERSION", "").strip() or "131.0.0.0"
+            cmd.append(f"--user-agent={vanilla_ua(version)}")
         return cmd
 
     async def __aenter__(self) -> "Browser":
@@ -427,6 +453,14 @@ class Browser:
     async def launch(self, timeout: float = 40.0) -> None:
         cmd = self._build_command()
         self.user_data_dir.mkdir(parents=True, exist_ok=True)
+        # A reused slot profile still has the previous run's DevToolsActivePort;
+        # remove it so we never connect to a stale, already-closed port.
+        stale_port = self._profile_port_file()
+        if stale_port is not None:
+            try:
+                stale_port.unlink()
+            except OSError:
+                pass
         err_fh = open(self._stderr_path, "ab")
         creationflags = 0
         if sys.platform.startswith("win"):
@@ -435,25 +469,28 @@ class Browser:
             self.proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.DEVNULL, stderr=err_fh, creationflags=creationflags)
         finally:
             err_fh.close()
-        port_file = self._profile_port_file()
-        deadline = time.monotonic() + timeout
-        port = ""
-        while time.monotonic() < deadline:
-            if self.proc.returncode is not None:
+        try:
+            port_file = self._profile_port_file()
+            deadline = time.monotonic() + timeout
+            port = ""
+            while time.monotonic() < deadline:
+                if self.proc.returncode is not None:
+                    raise BrowserError("browser refused the session")
+                if port_file and port_file.exists():
+                    try:
+                        port = port_file.read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
+                    except Exception:
+                        port = ""
+                    if port:
+                        break
+                await asyncio.sleep(0.25)
+            if not port:
                 raise BrowserError("browser refused the session")
-            if port_file and port_file.exists():
-                try:
-                    port = port_file.read_text(encoding="utf-8", errors="ignore").splitlines()[0].strip()
-                except Exception:
-                    port = ""
-                if port:
-                    break
-            await asyncio.sleep(0.25)
-        if not port:
+            self.cdp = CDP(f"ws://127.0.0.1:{port}{await self._browser_ws_path(port)}")
+            await self.cdp.connect()
+        except Exception:
             await self.close()
-            raise BrowserError("browser refused the session")
-        self.cdp = CDP(f"ws://127.0.0.1:{port}{await self._browser_ws_path(port)}")
-        await self.cdp.connect()
+            raise
 
     def _profile_port_file(self) -> Path | None:
         # The command uses self._tmp_profile only after _build_command ran.
@@ -489,13 +526,42 @@ class Browser:
         return page
 
     async def clear_cookies(self) -> None:
-        if self.cdp:
+        if not self.cdp:
+            return
+        try:
+            await self.cdp.send("Network.clearBrowserCookies")
+        except Exception:
+            pass
+        for origin in ("https://dash.cloudflare.com", "https://www.cloudflare.com", "https://cloudflare.com"):
             try:
-                await self.cdp.send("Network.clearBrowserCookies")
+                await self.cdp.send(
+                    "Storage.clearDataForOrigin",
+                    {"origin": origin, "storageTypes": "cookies,local_storage,indexeddb,service_workers,cache_storage"},
+                )
             except Exception:
                 pass
+
+    def _kill_tree(self) -> None:
+        """Kill the browser process and all Chromium child processes."""
+        proc = self.proc
+        if proc is None:
+            return
+        if sys.platform.startswith("win"):
+            pid = getattr(proc, "pid", None)
+            if pid:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/PID", str(pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=15,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                except Exception:
+                    pass
+        elif proc.returncode is None:
             try:
-                await self.cdp.send("Storage.clearDataForOrigin", {"origin": "https://dash.cloudflare.com", "storageTypes": "cookies,local_storage"})
+                proc.terminate()
             except Exception:
                 pass
 
@@ -507,21 +573,85 @@ class Browser:
                 pass
             await self.cdp.close()
             self.cdp = None
-        if self.proc is not None and self.proc.returncode is None:
-            try:
-                self.proc.terminate()
-                await asyncio.wait_for(self.proc.wait(), timeout=5)
-            except Exception:
+        proc = self.proc
+        if proc is not None:
+            if proc.returncode is None:
                 try:
-                    self.proc.kill()
+                    await asyncio.wait_for(proc.wait(), timeout=2)
                 except Exception:
                     pass
+            if proc.returncode is None:
+                self._kill_tree()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=8)
+                except Exception:
+                    try:
+                        proc.kill()
+                        await asyncio.wait_for(proc.wait(), timeout=3)
+                    except Exception:
+                        pass
+            self.proc = None
         if self._tmp_profile is not None:
             shutil.rmtree(self._tmp_profile, ignore_errors=True)
             self._tmp_profile = None
 
 
 # ------------------------------------------------------------------ DOM steps
+async def _trusted_mouse_click(page: Page, x: float, y: float) -> None:
+    for kind in ("mouseMoved", "mousePressed", "mouseReleased"):
+        await page.browser.cdp.send(
+            "Input.dispatchMouseEvent",
+            {"type": kind, "x": float(x), "y": float(y), "button": "left", "clickCount": 1},
+            page.session_id,
+            timeout=10,
+        )
+        await asyncio.sleep(0.06)
+
+
+async def element_rect(page: Page, selector: str) -> dict[str, float] | None:
+    """Scroll ``selector`` into view and return its viewport rectangle."""
+    script = r"""
+    ((selector) => {
+      const el = document.querySelector(selector);
+      if (!el) return null;
+      el.scrollIntoView({block: 'center', inline: 'center'});
+      const r = el.getBoundingClientRect();
+      return JSON.stringify({x: r.left, y: r.top, w: r.width, h: r.height});
+    })(%s)
+    """ % json.dumps(selector)
+    try:
+        raw = await page.evaluate(script)
+    except BrowserError:
+        return None
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    return {k: float(data.get(k) or 0) for k in ("x", "y", "w", "h")}
+
+
+async def trusted_click(page: Page, selector: str, timeout: float = 10.0) -> bool:
+    """Click the first element matching ``selector`` with trusted CDP input."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        rect = await element_rect(page, selector)
+        if rect and rect["w"] > 0 and rect["h"] > 0:
+            await asyncio.sleep(0.15)
+            # Re-read the rectangle after scrolling has settled.
+            rect = await element_rect(page, selector) or rect
+            try:
+                await _trusted_mouse_click(page, rect["x"] + rect["w"] / 2, rect["y"] + rect["h"] / 2)
+                return True
+            except Exception:
+                pass
+        await asyncio.sleep(0.3)
+    return False
+
+
 async def fill_signup_form(page: Page, email: str, password: str) -> bool:
     """Fill e-mail + password fields on the sign-up page, if present."""
     script = r"""
@@ -533,13 +663,26 @@ async def fill_signup_form(page: Page, email: str, password: str) -> bool:
         el.dispatchEvent(new Event('input', { bubbles: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
       };
-      const emailEl = document.querySelector('input[name=signup_email]') || document.querySelector('input[type=email]') || document.querySelector('#email');
+      const emailEl = document.querySelector('[data-testid=signup-input-email]')
+        || document.querySelector('input[name=signup_email]')
+        || document.querySelector('input[type=email]')
+        || document.querySelector('#email');
       if (!emailEl) return 'no-email';
       set(emailEl, email);
-      const pwEl = document.querySelector('input[name=password]') || document.querySelector('input[type=password]');
+      const pwEl = document.querySelector('[data-testid=signup-input-password]')
+        || document.querySelector('input[name=password]')
+        || document.querySelector('input[type=password]');
       if (pwEl) set(pwEl, password);
-      const terms = document.querySelector('input[type=checkbox]');
-      if (terms && !terms.checked) terms.click();
+      const terms = document.querySelector('[data-testid*=terms] input[type=checkbox]')
+        || document.querySelector('input[type=checkbox]')
+        || document.querySelector('[role=checkbox]');
+      if (terms) {
+        if (terms.tagName === 'INPUT') {
+          if (!terms.checked) terms.click();
+        } else if (terms.getAttribute('aria-checked') !== 'true') {
+          terms.click();
+        }
+      }
       return 'ok';
     })(%s, %s)
     """ % (json.dumps(email), json.dumps(password))
@@ -549,7 +692,78 @@ async def fill_signup_form(page: Page, email: str, password: str) -> bool:
         return False
 
 
-async def click_submit(page: Page) -> bool:
+async def solve_turnstile(page: Page, attempts: int = 4, timeout: float = 10.0) -> bool:
+    """Click the Turnstile widget with trusted mouse input until it solves.
+
+    Cloudflare's sign-up page renders the challenge inside
+    ``[data-testid=challenge-widget-container]`` and writes the response into a
+    hidden ``input[name=cf_challenge_response]``.  Synthetic JS clicks do not
+    count as user activation, so we dispatch real CDP mouse events and retry
+    until the hidden token is populated.
+    """
+    token_js = r"""
+    (() => {
+      const el = document.querySelector('input[name=cf_challenge_response], textarea[name=cf_challenge_response]');
+      return el ? String(el.value || '').length : 0;
+    })()
+    """
+    try:
+        if int(await page.evaluate(token_js) or 0) > 0:
+            return True
+    except Exception:
+        pass
+    container_selectors = (
+        "[data-testid=challenge-widget-container]",
+        "iframe[src*='challenges.cloudflare.com']",
+    )
+    for _attempt in range(max(1, attempts)):
+        clicked = False
+        for selector in container_selectors:
+            rect = await element_rect(page, selector)
+            if not rect or rect["w"] <= 0 or rect["h"] <= 0:
+                continue
+            await asyncio.sleep(0.2)
+            rect = await element_rect(page, selector) or rect
+            x = rect["x"] + min(28.0, max(8.0, rect["w"] / 2))
+            y = rect["y"] + min(60.0, max(8.0, rect["h"] / 2))
+            try:
+                await _trusted_mouse_click(page, x, y)
+                clicked = True
+            except Exception:
+                clicked = False
+            break
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                if int(await page.evaluate(token_js) or 0) > 0:
+                    return True
+            except Exception:
+                pass
+            if clicked:
+                await asyncio.sleep(0.5)
+            else:
+                break
+        await asyncio.sleep(0.5)
+    try:
+        return int(await page.evaluate(token_js) or 0) > 0
+    except Exception:
+        return False
+
+
+async def click_submit(page: Page, selector: str | None = None, timeout: float = 12.0) -> bool:
+    """Submit the visible form with a trusted click (JS click as fallback)."""
+    selectors = [selector] if selector else ["button[type=submit]", "button[data-testid*=signup]", "form button"]
+    for candidate in selectors:
+        if not candidate:
+            continue
+        # Wait briefly until the button exists and is enabled.
+        await page.wait_for(
+            "(() => { const b = document.querySelector(%s); return Boolean(b) && !b.disabled; })()" % json.dumps(candidate),
+            timeout=min(8.0, timeout),
+            interval=0.25,
+        )
+        if await trusted_click(page, candidate, timeout=min(3.0, timeout)):
+            return True
     script = r"""
     (() => {
       const btn = document.querySelector('button[type=submit]') || document.querySelector('button[data-testid*=signup]') || document.querySelector('form button');
@@ -562,6 +776,75 @@ async def click_submit(page: Page) -> bool:
         return bool(await page.evaluate(script))
     except BrowserError:
         return False
+
+
+async def fill_login_form(page: Page, email: str, password: str, timeout: float = 30.0) -> bool:
+    """Fill the Cloudflare login form using trusted clicks + text insertion."""
+    if not await page.wait_for(
+        "document.querySelector('[data-testid=login-input-email], input[type=email], input[name=email]')",
+        timeout=timeout,
+        interval=0.5,
+    ):
+        return False
+    for selector, text in (
+        ("[data-testid=login-input-email], input[type=email], input[name=email]", email),
+        ("[data-testid=login-input-password], input[type=password]", password),
+    ):
+        rect = await element_rect(page, selector)
+        if not rect:
+            return False
+        await asyncio.sleep(0.2)
+        rect = await element_rect(page, selector) or rect
+        try:
+            await _trusted_mouse_click(page, rect["x"] + rect["w"] / 2, rect["y"] + rect["h"] / 2)
+            await asyncio.sleep(0.15)
+            try:
+                await page.evaluate(
+                    "(() => { const el = document.querySelector(%s); if (el) { el.focus(); if (el.select) el.select(); } })()" % json.dumps(selector)
+                )
+            except Exception:
+                pass
+            await page.browser.cdp.send("Input.insertText", {"text": text}, page.session_id, timeout=10)
+            await asyncio.sleep(0.3)
+        except Exception:
+            return False
+    return True
+
+
+async def login(page: Page, email: str, password: str, timeout: float = 45.0) -> bool:
+    """Log into the Cloudflare dashboard (trusted typing + Turnstile wait)."""
+    if not await fill_login_form(page, email, password, timeout=min(30.0, timeout)):
+        return False
+    submit = "button[type=submit]"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            enabled = await page.evaluate("(() => { const b = document.querySelector('button[type=submit]'); return Boolean(b) && !b.disabled; })()")
+            token_len = int(
+                await page.evaluate("(() => { const i = document.querySelector('input[name=cf_challenge_response]'); return i ? i.value.length : 0; })()") or 0
+            )
+            widget = bool(await page.evaluate("Boolean(document.querySelector('[data-testid=challenge-widget-container]'))"))
+        except Exception:
+            enabled, token_len, widget = False, 0, False
+        if enabled and (token_len > 0 or not widget):
+            break
+        await asyncio.sleep(0.5)
+    if not await click_submit(page, submit, timeout=8.0):
+        return False
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            href = str(await page.evaluate("location.href") or "")
+        except Exception:
+            href = ""
+        if "/login" not in href and ("/home" in href or "two-factor-interstitial" in href or href.rstrip("/") in ("https://dash.cloudflare.com",)):
+            return True
+        await asyncio.sleep(1.0)
+    try:
+        href = str(await page.evaluate("location.href") or "")
+    except Exception:
+        href = ""
+    return "/login" not in href
 
 
 async def fill_verification_code(page: Page, code: str) -> bool:

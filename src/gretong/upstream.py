@@ -191,7 +191,9 @@ class Upstream:
 
         tried: set[str] = set()
         last = UpstreamError(UpstreamFailure(503, "no account in the pool is available right now"))
-        async with self._session() as session:
+        session = self._session()
+        handed_off = False
+        try:
             for _name, offer in candidates:
                 for _ in range(self.max_accounts):
                     accounts = self._candidate_accounts(tried)
@@ -213,7 +215,15 @@ class Upstream:
                             break
                         continue
                     if stream:
-                        return Completion(stream=True, chunks=self._iter_chunks(resp, account), account=account, model=offer.raw)
+                        # The response body is read after this method returns, so
+                        # the session must stay alive until the iterator finishes.
+                        handed_off = True
+                        return Completion(
+                            stream=True,
+                            chunks=self._iter_chunks(resp, account, session),
+                            account=account,
+                            model=offer.raw,
+                        )
                     try:
                         text = await resp.text()
                         data = json.loads(text)
@@ -225,6 +235,9 @@ class Upstream:
                         resp.release()
                     self.pool.mark_success(account.id)
                     return Completion(stream=False, data=data, account=account, model=offer.raw)
+        finally:
+            if not handed_off:
+                await session.close()
         raise last
 
     def _apply_failure(self, failure: UpstreamFailure) -> None:
@@ -235,7 +248,12 @@ class Upstream:
         elif failure.park_seconds is not None:
             self.pool.park(failure.account_id, failure.park_seconds, failure.message)
 
-    async def _iter_chunks(self, resp: aiohttp.ClientResponse, account: Account) -> AsyncIterator[bytes]:
+    async def _iter_chunks(
+        self,
+        resp: aiohttp.ClientResponse,
+        account: Account,
+        session: aiohttp.ClientSession,
+    ) -> AsyncIterator[bytes]:
         try:
             async for chunk in resp.content.iter_any():
                 if chunk:
@@ -243,10 +261,16 @@ class Upstream:
             self.pool.mark_success(account.id)
         finally:
             resp.release()
+            await session.close()
 
     # -------------------------------------------------------------- catalog
     async def refresh_models(self, account: Account | None = None) -> list[str]:
-        """Fetch the upstream model list and merge it into the catalog."""
+        """Fetch the upstream model list and merge it into the catalog.
+
+        Without an account only the public model list is attempted; Cloudflare
+        currently answers 404 for the public paths, so callers fall back to the
+        built-in default offers instead of surfacing a hard failure.
+        """
         headers = {"Accept": "application/json", "User-Agent": USER_AGENT}
         if account is not None and account.api_token:
             headers["Authorization"] = f"Bearer {account.api_token}"
@@ -255,6 +279,8 @@ class Upstream:
             for template in MODELS_PATHS:
                 account_id = account.account_id if account else ""
                 if "{account_id}" in template and not account_id:
+                    continue
+                if account is None and "public" not in template:
                     continue
                 url = _url_for(self.base_url, account_id, template)
                 try:
@@ -270,6 +296,8 @@ class Upstream:
                 if ids:
                     self.catalog.ingest(ids)
                     return ids
+        if account is None:
+            return []
         if last_error is not None:
             raise last_error if isinstance(last_error, Exception) else RuntimeError(str(last_error))
         return []
@@ -342,24 +370,93 @@ def build_payload(
     return payload
 
 
-async def probe_account(account: Account, base_url: str | None = None) -> tuple[bool, str]:
-    """Verify a token by asking a tiny model to say ok (used after farming)."""
+class _ProbeCatalog:
+    """In-memory catalog with the known-good default offers.
+
+    The probe must not depend on ``store/catalog.json``: a fresh install (or a
+    failed earlier catalogue refresh) leaves it empty and every probe would
+    otherwise fail with ``no matching upstream offer`` even for a valid token.
+    """
+
+    def load(self) -> dict[str, Offer]:
+        from .catalog import DEFAULT_OFFERS, short_name
+
+        return {short_name(raw): Offer(slot=slot, raw=raw) for raw, slot in DEFAULT_OFFERS}
+
+    def seed(self) -> dict[str, Offer]:
+        return self.load()
+
+
+PROBE_MODELS = ("@grt/qwen3.8-27b", "@grt/gemma-4-26b-a4b-it")
+
+
+def _probe_attempts() -> int:
+    try:
+        return max(1, int(os.environ.get("GRETONG_PROBE_ATTEMPTS", "3") or 3))
+    except ValueError:
+        return 3
+
+
+def _probe_delay() -> float:
+    try:
+        return max(0.0, float(os.environ.get("GRETONG_PROBE_DELAY", "4") or 4))
+    except ValueError:
+        return 4.0
+
+
+async def probe_account(
+    account: Account,
+    base_url: str | None = None,
+    models: Iterable[str] | None = None,
+    attempts: int | None = None,
+) -> tuple[bool, str]:
+    """Verify a token by asking a tiny model to say ok (used after farming).
+
+    A freshly minted Cloudflare token can take several seconds to propagate,
+    so retryable authentication/network failures are retried (3 attempts by
+    default, 4 s apart) and the probe walks the fallback models when a model
+    offer is rejected.
+    """
     upstream = Upstream(
         pool=_ProbePool(account),
+        catalog=_ProbeCatalog(),  # type: ignore[arg-type]
         base_url=base_url,
         timeout_s=45.0,
         max_accounts=1,
     )
     payload = {"messages": [{"role": "user", "content": "say ok"}], "max_tokens": 8}
-    try:
-        result = await upstream.complete(payload, ["@grt/qwen3.8-27b"], stream=False)
-    except UpstreamError as exc:
-        return False, exc.failure.message
-    except Exception as exc:  # network
-        return False, str(exc)
-    if result.data is None:
-        return False, "the new token did not answer"
-    return True, ""
+    model_list = list(models) if models is not None else list(PROBE_MODELS)
+    tries = max(1, attempts if attempts is not None else _probe_attempts())
+    delay = _probe_delay()
+    last_error = "the new token did not answer"
+    for attempt in range(tries):
+        retryable = False
+        for model in model_list:
+            try:
+                result = await upstream.complete(payload, [model], stream=False)
+            except UpstreamError as exc:
+                last_error = exc.failure.message
+                status = exc.failure.status
+                lower = last_error.lower()
+                if "no matching upstream offer" in lower:
+                    continue
+                if status in (400, 404) and ("model" in lower or "no such" in lower or "not found" in lower):
+                    continue
+                retryable = bool(exc.failure.retryable) or status in (401, 403, 429, 502, 503)
+                break
+            except Exception as exc:  # network
+                last_error = str(exc)
+                retryable = True
+                break
+            if result.data is None:
+                last_error = "the new token did not answer"
+                retryable = True
+                break
+            return True, ""
+        if not retryable or attempt + 1 >= tries:
+            break
+        await asyncio.sleep(delay)
+    return False, last_error
 
 
 class _ProbePool(Pool):

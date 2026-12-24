@@ -123,7 +123,7 @@ gretong pool refresh       refresh the model catalog using a pooled account
 gretong farm [once]        run one farming round in the foreground
 gretong iii [status]       show III engine, catalog, exits, cooldowns and stats
 gretong iii models [--refresh]   list live III models (dynamic catalog)
-gretong iii refresh        refresh the III catalog from opencode.ai + CLI
+gretong iii refresh        refresh the III catalog from the opencode.ai /models feed
 gretong iii test [MODEL] [--proxy URL]   run a tiny "say ok" request
 gretong iii on|off|config  enable/disable or print III configuration
 gretong iii set KEY VALUE  update a setting in store/iii.json
@@ -138,11 +138,14 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
 
 * **Dynamic catalog.** `store/iii-models.json` is fetched from
   `https://opencode.ai/inference/openai/v1/models` (chat models with zero text
-  price exposing `chat-completions` or `responses`) and intersected with the
-  models the installed CLI advertises (`opencode-cli.exe --standalone models`).
-  Nothing is hard-coded: the builtin list is only an offline fallback.  The
-  catalog refreshes on start, when stale (`III_MODELS_TTL`, default 1800 s) and
-  from the background refresh loop every 60 s.
+  price exposing `chat-completions` or `responses`).  That feed is authoritative:
+  every matching model is listed, even when the installed CLI's
+  `opencode-cli.exe --standalone models` output differs for the active profile.
+  Set `verify_cli_models` (`III_VERIFY_CLI_MODELS=1`) to optionally intersect
+  the feed with the CLI-advertised list; it is off by default.  Nothing is
+  hard-coded: the builtin list is only an offline fallback.  The catalog
+  refreshes on start, when stale (`III_MODELS_TTL`, default 1800 s) and from the
+  background refresh loop every 60 s.
 * **Naming.** Public names are `@grt/iii/<id>` in `/v1/models`.  Requests also
   accept `@grt/iii`, `iii/<id>`, `opencode/<id>`, `oc/<id>` and bare ids;
   `#tag` suffixes are ignored.  The default model is
@@ -368,7 +371,7 @@ outside the gretong home; `sync-nine-router` writes timestamped
 | `III_MODELS_URL` | model feed for the dynamic catalog |
 | `III_MODELS_TTL` | catalog freshness in seconds (default `1800`) |
 | `III_DIRECT_FIRST` | set `0` to try exits before direct |
-| `III_VERIFY_CLI_MODELS` | set `0` to skip intersecting with the CLI model list |
+| `III_VERIFY_CLI_MODELS` | set `1` to intersect the opencode `/models` feed with the CLI model list (default off: the feed is authoritative) |
 | `III_STRICT_MODELS` | set `1` to reject unknown/stale model names instead of falling back |
 | `III_DISABLED` | set `1` to disable the III engine completely |
 | `III_RELAY_PORT`, `III_RELAY_HOST` | defaults for `gretong relay` (default `30200`, `127.0.0.1`) |

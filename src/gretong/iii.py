@@ -153,7 +153,10 @@ class IiiConfig:
     exit_cooldown_s: float = 120.0
     models_url: str = DEFAULT_MODELS_URL
     models_ttl_s: float = 1800.0
-    verify_cli_models: bool = True
+    # The opencode /models feed is authoritative by default.  Set this to True
+    # to intersect the feed with `opencode-cli --standalone models` (the CLI
+    # list can differ between profiles and lag behind the feed).
+    verify_cli_models: bool = False
     cli_probe_timeout_s: float = 30.0
     default_model: str = ""
     pinned_models: list[str] = field(default_factory=list)
@@ -597,6 +600,7 @@ class IiiCatalog:
             "age_s": int(time.time() - fetched) if fetched else None,
             "stale": (not fetched) or (time.time() - fetched) > ttl,
             "candidates": int(cache.get("candidates") or 0),
+            "verify_cli_models": bool(self.config_loader().verify_cli_models),
             "cli_checked_at": float(cache.get("cli_checked_at") or 0) or None,
             "cli_models": list(cache.get("cli_models") or []),
             "last_error": self.last_refresh_error,
@@ -722,9 +726,10 @@ class IiiCatalog:
             except Exception as exc:
                 candidates = None
                 self.last_refresh_error = f"{exc.__class__.__name__}: {exc}"[:200]
-            # 2. CLI advertised models (cached if the probe fails)
-            cli_models: list[str] = [str(m) for m in (cache.get("cli_models") or [])]
-            cli_checked_at = float(cache.get("cli_checked_at") or 0)
+            # 2. Optional CLI verification: the feed stays authoritative unless
+            #    the operator explicitly opts into intersecting with the CLI.
+            cli_models: list[str] = []
+            cli_checked_at = 0.0
             if cfg.verify_cli_models:
                 try:
                     listed = await self.cli_lister(cfg)

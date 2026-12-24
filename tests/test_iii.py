@@ -159,6 +159,7 @@ class ConfigTests(BaseCase):
     def test_roundtrip_and_env_overrides(self) -> None:
         cfg = IiiConfig.load()
         self.assertTrue(cfg.direct_first)
+        self.assertFalse(cfg.verify_cli_models)
         self.assertEqual(cfg.max_parallel, 4)
         self.assertEqual(cfg.exits, ["http://127.0.0.1:8123", "http://127.0.0.1:8125"])
         cfg.enabled = True
@@ -178,10 +179,12 @@ class ConfigTests(BaseCase):
         os.environ["III_EXITS"] = "http://127.0.0.1:7001,http://127.0.0.1:7002"
         os.environ["III_DISABLED"] = "1"
         os.environ["III_STRICT_MODELS"] = "0"
+        os.environ["III_VERIFY_CLI_MODELS"] = "1"
         loaded = IiiConfig.load()
         self.assertEqual(loaded.max_parallel, 2)
         self.assertEqual(loaded.exits, ["http://127.0.0.1:7001", "http://127.0.0.1:7002"])
         self.assertFalse(loaded.strict_models)
+        self.assertTrue(loaded.verify_cli_models)
         self.assertFalse(loaded.effective_enabled)
 
 
@@ -221,10 +224,46 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(desc["count"], 2)
         self.assertEqual(desc["source"], IiiConfig().models_url)
         self.assertFalse(desc["stale"])
+        self.assertTrue(desc["verify_cli_models"])
+        self.assertEqual(desc["cli_models"], CLI_LIST)
         # A fresh cache survives a new instance without touching the network.
         fresh = IiiCatalog(cache_path=self.home / "store" / "iii-models.json", config_loader=lambda: self.cfg)
         fresh.load_cache()
         self.assertEqual(fresh.ids(), [BIG, MUSE])
+
+    async def test_feed_is_authoritative_without_cli_verification(self) -> None:
+        # Default config: the opencode /models feed defines the catalog, even
+        # when the installed CLI reports fewer models for its profile.
+        self.cfg = IiiConfig(enabled=True, exits=[])
+        self.assertFalse(self.cfg.verify_cli_models)
+        listed_calls: list[bool] = []
+
+        async def lister(cfg):
+            listed_calls.append(True)
+            return [BIG]
+
+        async def fetcher(url):
+            return FEED
+
+        catalog = IiiCatalog(
+            cache_path=self.home / "store" / "iii-models.json",
+            config_loader=lambda: self.cfg,
+            fetcher=fetcher,
+            cli_lister=lister,
+        )
+        self.assertTrue(await catalog.refresh(force=True))
+        self.assertEqual(catalog.ids(), [BIG, MUSE])
+        self.assertEqual(listed_calls, [])
+        desc = catalog.describe()
+        self.assertEqual(desc["count"], 2)
+        self.assertEqual(desc["candidates"], 2)
+        self.assertFalse(desc["verify_cli_models"])
+        self.assertEqual(desc["cli_models"], [])
+        self.assertIsNone(desc["cli_checked_at"])
+
+        # The cached catalog is now complete without any CLI probe.
+        reloaded = IiiCatalog(cache_path=self.home / "store" / "iii-models.json", config_loader=lambda: self.cfg)
+        self.assertEqual(reloaded.ids(), [BIG, MUSE])
 
     async def test_pinned_exclude_and_default(self) -> None:
         self.cfg.pinned_models = ["pinned-x"]

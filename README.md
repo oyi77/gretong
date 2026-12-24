@@ -281,9 +281,16 @@ answer `404` instead.  That compatibility fallback keeps older clients and
 unsynced combos working while the stored combo is updated.  Upstream rate limits
 keep the legacy contract: HTTP 429
 `{"error":{"message":"free usage limit reached or the upstream refused the request","type":"rate_limit_error","code":"rate_limit_exceeded",...}}`.
-The opencode free-tier quota is tied to the signed-in CLI profile, so when it is
-exhausted every route (direct and exits) reports the same limit; the engine cools
-the routes down and recovers automatically after the upstream reset window.
+The opencode free-tier quota is rolling (the reset window is about an hour) and
+applies both to a signed-in CLI profile credential and, anonymously, to the
+egress IP.  If a profile holds an OAuth credential whose quota is exhausted,
+every route reports `free usage limit reached`; pointing `III_PROFILE` at a
+profile with an empty `.local/share/opencode` uses the anonymous per-IP quota
+instead.  With the Psiphon exits healthy and `direct_first` off, requests use
+those exit IPs without spending a direct attempt on an exhausted IP; the engine
+still cools a route down after a limit error and fails over to the other exit.
+When every route is cooling, failed requests keep the legacy 429/503 contracts
+until the upstream reset.
 
 `C:\opencode\relay.py` is now a thin launcher for this module: the service
 command (`python C:\opencode\relay.py --port 30200`) and the `III_CLI`,

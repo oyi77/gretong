@@ -33,6 +33,11 @@ Usage:
   gretong update [--check]   check for / explain how to install a newer release
   gretong pool ...           manage farmed accounts (list, add, rm, refresh)
   gretong farm [once]        run one farming round in the foreground
+  gretong iii [status|models|refresh|test|on|off|config|set]
+                             manage the native III free-model engine
+  gretong relay [--port N]   run the standalone OpenAI-compatible III relay
+  gretong relay start|stop|status
+                             manage the relay as a background process
 
 Combo options:
   --no-rotate                always start from the first model
@@ -45,6 +50,15 @@ Environment:
   GRETONG_UA_VANILLA         use a vanilla Chrome user agent
   GRETONG_ROTATE_SCRIPT      script that rotates WARP endpoints
   GRETONG_UPSTREAM_BASE      override the inference API base URL
+  III_CLI                    path to the III / opencode CLI (auto-detected)
+  III_PROFILE, III_WORK      profile and working directory for the CLI
+  III_EXITS                  comma-separated exit proxy URLs (default :8123,:8125)
+  III_TIMEOUT                per-attempt timeout in seconds (default 900)
+  III_MAX_PARALLEL           concurrent CLI attempts (default 4)
+  III_DISABLED=1             disable the III engine
+  III_MODELS_URL             feed used for the dynamic free-model catalog
+  III_MODELS_TTL             catalog freshness in seconds (default 1800)
+  III_STRICT_MODELS=1        reject unknown model names instead of falling back
 
 Files:
   home      {home_dir()}
@@ -65,10 +79,28 @@ def cmd_models(args: list[str]) -> int:
         from .farmer import refresh_catalog
         from .vault import Pool
 
-        ids = refresh_catalog(Pool(), Catalog())
-        if not ids:
-            return _err("gretong: could not refresh the model catalog")
-        print(f"catalog refreshed: {len(ids)} model(s) reported upstream")
+        cf_ids: list[str] = []
+        try:
+            cf_ids = refresh_catalog(Pool(), Catalog())
+        except Exception:
+            cf_ids = []
+        if cf_ids:
+            print(f"catalog refreshed: {len(cf_ids)} model(s) reported upstream")
+        try:
+            import asyncio
+
+            from .iii import IiiCatalog
+
+            iii_catalog = IiiCatalog()
+            if asyncio.run(iii_catalog.refresh(force=True)):
+                print(f"iii catalog refreshed: {len(iii_catalog.models())} free model(s)")
+            else:
+                print(f"iii catalog refresh failed: {iii_catalog.last_refresh_error or 'no answer'}")
+        except Exception as exc:
+            print(f"iii catalog refresh failed: {exc.__class__.__name__}")
+        if not cf_ids:
+            # A failed Cloudflare refresh is fine as long as the III feed worked.
+            pass
     cfg = Config.load()
     catalog = Catalog()
     offers = catalog.load()
@@ -79,6 +111,15 @@ def cmd_models(args: list[str]) -> int:
         offer = offers.get(name)
         if offer is not None:
             print(f"{name}  ->  {offer.raw}")
+    try:
+        from .iii import IiiCatalog, IiiConfig, canonical_iii
+
+        iii_cfg = IiiConfig.load()
+        if iii_cfg.effective_enabled:
+            for model in IiiCatalog().models():
+                print(f"{canonical_iii(model.id)}  ->  opencode/{model.id}")
+    except Exception:
+        pass
     return 0
 
 
@@ -169,6 +210,20 @@ def cmd_doctor(args: list[str]) -> int:
     routes = Egress().load_routes()
     print(f"routes: {len(routes)}")
     print(f"routes: {route_summary(routes)}")
+    try:
+        from .iii import IiiCatalog, IiiConfig
+
+        icfg = IiiConfig.load()
+        icat = IiiCatalog()
+        desc = icat.describe()
+        print(
+            f"iii: {'on' if icfg.effective_enabled else 'off'}  "
+            f"cli: {'found' if icfg.cli_exists else 'missing'}  "
+            f"models: {desc.get('count', 0)} ({desc.get('source', 'none')})  "
+            f"exits: {len(icfg.exits)}"
+        )
+    except Exception as exc:
+        print(f"iii: error ({exc.__class__.__name__})")
     print(f"logs: {logs_dir()}")
     print(f"diag: {logs_dir() / ('diag-' + time.strftime('%Y-%m-%d') + '.log')}")
     return 0
@@ -185,6 +240,12 @@ def _render_panel(snapshot: dict) -> str:
         f"prompts   caveman={snapshot.get('caveman')} rtk={'on' if snapshot.get('rtk') else 'off'} ponytail={snapshot.get('ponytail')}",
         f"routes    {snapshot.get('routes', 0)} — {snapshot.get('routes_detail', '')}",
     ]
+    iii = snapshot.get("iii") or {}
+    if iii:
+        lines.append(
+            f"iii       {'on' if iii.get('enabled') else 'off'} — {iii.get('models', 0)} live model(s), "
+            f"cli {'found' if iii.get('cli_exists') else 'missing'}, {iii.get('exits_total', 0)} exit route(s)"
+        )
     combos = snapshot.get("combos") or []
     if combos:
         lines.append("combos")
@@ -348,6 +409,252 @@ def _take_port(args: list[str]) -> tuple[int | None, list[str]]:
     return port, rest
 
 
+def cmd_iii(args: list[str]) -> int:
+    import asyncio
+
+    from .iii import IiiCatalog, IiiConfig, IiiEngine, canonical_iii
+
+    ensure_home()
+    action = args[0] if args else "status"
+    if action in ("on", "enable"):
+        cfg = IiiConfig.load()
+        cfg.enabled = True
+        cfg.save()
+        print("iii: on")
+        return 0
+    if action in ("off", "disable"):
+        cfg = IiiConfig.load()
+        cfg.enabled = False
+        cfg.save()
+        print("iii: off")
+        return 0
+    if action == "config":
+        print(json.dumps(IiiConfig.load().to_dict(), indent=2))
+        return 0
+    if action == "set":
+        if len(args) < 3:
+            return _err("usage: gretong iii set KEY VALUE")
+        key, value = args[1].strip(), args[2].strip()
+        cfg = IiiConfig.load()
+        string_keys = {"cli", "profile", "work", "default_model", "models_url"}
+        int_keys = {"timeout_s", "max_parallel"}
+        float_keys = {"direct_cooldown_s", "exit_cooldown_s", "models_ttl_s", "cli_probe_timeout_s"}
+        bool_keys = {"direct_first", "verify_cli_models", "strict_models"}
+        list_keys = {"exits", "pinned_models", "exclude_models"}
+        try:
+            if key in string_keys:
+                setattr(cfg, key, value)
+            elif key in int_keys:
+                setattr(cfg, key, int(value))
+            elif key in float_keys:
+                setattr(cfg, key, float(value))
+            elif key in bool_keys:
+                setattr(cfg, key, value.strip().lower() not in ("0", "false", "no", "off", ""))
+            elif key in list_keys:
+                setattr(cfg, key, [v.strip() for v in value.split(",") if v.strip()])
+            elif key == "enabled":
+                cfg.enabled = None if value.lower() in ("auto", "default") else value.lower() not in ("0", "false", "no", "off")
+            else:
+                return _err(f"unknown iii setting: {key}")
+        except ValueError:
+            return _err(f"invalid value for {key}: {value}")
+        cfg.save()
+        print(f"iii {key} set")
+        return 0
+    if action == "models":
+        catalog = IiiCatalog()
+
+        async def _load_models() -> None:
+            if "--refresh" in args[1:]:
+                await catalog.refresh(force=True)
+            else:
+                await catalog.ensure_loaded()
+
+        asyncio.run(_load_models())
+        desc = catalog.describe()
+        models = catalog.models()
+        print(f"iii models: {len(models)} ({desc.get('source')}, age {desc.get('age_s')}s)")
+        for model in models:
+            api = ",".join(model.apis) or "-"
+            print(f"{canonical_iii(model.id)}  ->  opencode/{model.id}  [{api}]")
+        return 0
+    if action == "refresh":
+        catalog = IiiCatalog()
+        ok = asyncio.run(catalog.refresh(force=True))
+        if not ok:
+            return _err(f"gretong: could not refresh the III catalog: {catalog.last_refresh_error or 'no answer'}")
+        desc = catalog.describe()
+        print(f"iii catalog refreshed: {desc.get('count', 0)} free model(s) from {desc.get('source')}")
+        return 0
+    if action == "test":
+        model = None
+        proxy = None
+        rest = args[1:]
+        i = 0
+        if rest and not rest[0].startswith("--"):
+            model = rest[0]
+            i = 1
+        while i < len(rest):
+            if rest[i] == "--proxy" and i + 1 < len(rest):
+                proxy = rest[i + 1]
+                i += 2
+            else:
+                return _err(f"unknown option: {rest[i]}")
+        engine = IiiEngine(IiiCatalog())
+        result = asyncio.run(engine.test(model, proxy))
+        if result.get("ok"):
+            text = str(result.get("text") or "").strip()
+            print(f"ok: {text}  model={result.get('model')} route={result.get('proxy') or 'direct'} took={result.get('duration_s')}s")
+            return 0
+        print(f"failed: {result.get('error') or 'no answer'}  model={result.get('model')} route={result.get('proxy') or 'direct'} took={result.get('duration_s')}s")
+        return 1
+    if action not in ("status", "show"):
+        return _err(f"unknown iii action: {action} (use status, models, refresh, test, on, off, config, set)")
+    cfg = IiiConfig.load()
+    catalog = IiiCatalog()
+    engine = IiiEngine(catalog)
+
+    async def _gather_status() -> dict:
+
+        await catalog.ensure_loaded()
+        return await engine.health()
+
+    health = asyncio.run(_gather_status())
+    desc = catalog.describe()
+    print(f"iii        {'on' if cfg.effective_enabled else 'off'}  (cli: {cfg.cli or '-'} {'found' if cfg.cli_exists else 'missing'})")
+    print(f"profile    {cfg.profile}")
+    print(f"work       {cfg.work}")
+    age = desc.get("age_s")
+    print(f"models     {desc.get('count', 0)} live — source {desc.get('source')}, age {age if age is not None else '-'}s, stale {'yes' if desc.get('stale') else 'no'}")
+    exits = ", ".join(f"{e.get('url')} {'up' if e.get('up') else 'down'}" for e in health.get("exits", [])) or "none"
+    print(f"exits      {exits}")
+    print(f"limits     parallel {cfg.max_parallel}, timeout {cfg.timeout_s}s, direct_first {'on' if cfg.direct_first else 'off'}")
+    cooldowns = health.get("cooldowns") or {}
+    if cooldowns:
+        text = ", ".join(f"{k} {v.get('seconds_remaining')}s ({v.get('reason', '')})" for k, v in cooldowns.items())
+    else:
+        text = "none"
+    print(f"cooldowns  {text}")
+    stats = health.get("stats") or {}
+    print(f"stats      requests={stats.get('requests', 0)} ok={stats.get('ok', 0)} failed={stats.get('failed', 0)} attempts={stats.get('attempts', 0)}")
+    for model in catalog.models():
+        print(f"  {canonical_iii(model.id)}  ({model.name or model.id})")
+    return 0
+
+
+def cmd_relay(args: list[str]) -> int:
+    from .paths import store_dir
+    from .service import _kill_tree, _spawn_detached, _wait_port, pid_alive, port_free
+
+    ensure_home()
+    action = args[0] if args and args[0] in ("start", "stop", "status") else None
+    pid_path = store_dir() / "relay.pid"
+    meta_path = store_dir() / "relay.json"
+
+    def _read_pid() -> int | None:
+        try:
+            return int(pid_path.read_text(encoding="utf-8").strip())
+        except Exception:
+            return None
+
+    def _running() -> int | None:
+        pid = _read_pid()
+        return pid if pid and pid_alive(pid) else None
+
+    def _meta_port() -> int:
+        try:
+            return int(json.loads(meta_path.read_text(encoding="utf-8")).get("port", 30200))
+        except Exception:
+            return 30200
+
+    if action == "stop":
+        pid = _running()
+        if not pid:
+            try:
+                pid_path.unlink()
+            except OSError:
+                pass
+            print("relay: not running")
+            return 0
+        _kill_tree(pid)
+        for _ in range(25):
+            if not pid_alive(pid):
+                break
+            time.sleep(0.1)
+        try:
+            pid_path.unlink()
+        except OSError:
+            pass
+        print("relay stopped")
+        return 0
+    if action == "status":
+        pid = _running()
+        if not pid:
+            print("relay: not running")
+            return 1
+        port = _meta_port()
+        print(f"relay: running on port {port} (pid {pid})")
+        print(f"api: http://127.0.0.1:{port}/v1")
+        return 0
+    if action == "start":
+        port = int(os.environ.get("III_RELAY_PORT", "30200"))
+        host = os.environ.get("III_RELAY_HOST", "127.0.0.1")
+        rest = args[1:]
+        i = 0
+        while i < len(rest):
+            if rest[i] == "--port" and i + 1 < len(rest):
+                try:
+                    port = int(rest[i + 1])
+                except ValueError:
+                    return _err("--port needs a number")
+                i += 2
+            elif rest[i].startswith("--port="):
+                try:
+                    port = int(rest[i].split("=", 1)[1])
+                except ValueError:
+                    return _err("--port needs a number")
+                i += 1
+            elif rest[i] == "--host" and i + 1 < len(rest):
+                host = rest[i + 1]
+                i += 2
+            elif rest[i].startswith("--host="):
+                host = rest[i].split("=", 1)[1]
+                i += 1
+            else:
+                return _err(f"unknown option: {rest[i]}")
+        existing = _running()
+        if existing:
+            print(f"relay: already running on port {_meta_port()} (pid {existing})")
+            print(f"api: http://127.0.0.1:{_meta_port()}/v1")
+            return 0
+        if not port_free(port):
+            print(f"relay: port {port} is already in use", file=sys.stderr)
+            return 1
+        out_path = logs_dir() / "relay.out"
+        try:
+            out_path.write_text("", encoding="utf-8")
+        except OSError:
+            pass
+        cmd = [sys.executable, "-m", "gretong", "relay", "--port", str(port), "--host", host]
+        proc = _spawn_detached(cmd, out_path)
+        if not _wait_port(port, proc, timeout=25):
+            tail = ""
+            try:
+                tail = out_path.read_text(encoding="utf-8", errors="ignore").strip().splitlines()[-1]
+            except Exception:
+                pass
+            print("relay: failed to start" + (f": {tail}" if tail else ""), file=sys.stderr)
+            return 1
+        pid_path.write_text(str(proc.pid), encoding="utf-8")
+        meta_path.write_text(json.dumps({"port": port, "host": host, "pid": proc.pid}), encoding="utf-8")
+        print(f"relay: started on port {port}")
+        print(f"api: http://{host}:{port}/v1")
+        return 0
+    from .relay import main as relay_main
+
+    return relay_main(args)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     ensure_home()
@@ -407,4 +714,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_pool(tail)
     if head == "farm":
         return cmd_farm(tail)
+    if head == "iii":
+        return cmd_iii(tail)
+    if head == "relay":
+        return cmd_relay(tail)
     return _err(f"unknown command: {head}\n\n{HELP}")

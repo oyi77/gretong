@@ -11,6 +11,8 @@ from pathlib import Path
 
 _TMP = tempfile.mkdtemp(prefix="gretong-tests-")
 os.environ["GRETONG_HOME"] = _TMP
+# Keep the smoke tests hermetic: the III engine has its own test module.
+os.environ["III_DISABLED"] = "1"
 
 from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 

@@ -16,6 +16,12 @@ from .catalog import Catalog, PREFIX
 from .combos import ComboRouter, combo_public_name, find_combo
 from .config import Config, diag_log
 from .farmer import Farmer
+from .iii import (
+    IiiError,
+    IiiRuntime,
+    canonical_iii,
+    is_iii_model,
+)
 from .upstream import Completion, Upstream, UpstreamError, build_payload
 from .vault import Pool
 
@@ -73,13 +79,14 @@ class GatewayError(Exception):
 
 
 class Gateway:
-    def __init__(self, config: Config | None = None) -> None:
+    def __init__(self, config: Config | None = None, iii_runtime: IiiRuntime | None = None) -> None:
         self.base_config = config or Config.load()
         self.pool = Pool()
         self.catalog = Catalog()
         self.router = ComboRouter()
         self.upstream = Upstream(self.pool, self.catalog)
         self.farmer = Farmer(self.pool, self.catalog, self.base_config)
+        self.iii = iii_runtime or IiiRuntime()
         self.started_at = time.time()
         self.farm_task: asyncio.Task[None] | None = None
         self._background: list[asyncio.Task[Any]] = []
@@ -100,6 +107,13 @@ class Gateway:
         if combo is not None:
             plan = self.router.plan(combo)
             return plan.models
+        if is_iii_model(model):
+            if not self.iii.enabled():
+                raise GatewayError(404, error_gone(model))
+            model_id = self.iii.catalog.resolve_id(model)
+            if not model_id:
+                raise GatewayError(404, error_gone(model))
+            return [canonical_iii(model_id)]
         offers = self.catalog.load()
         if model not in offers:
             raise GatewayError(404, error_gone(model))
@@ -117,6 +131,11 @@ class Gateway:
         for name in enabled:
             if name in offers and name not in ids:
                 ids.append(name)
+        if self.iii.enabled():
+            for model in self.iii.catalog.models():
+                name = canonical_iii(model.id)
+                if name not in ids:
+                    ids.append(name)
         return ids
 
     async def execute(self, model: str, payload: dict[str, Any], stream: bool) -> Completion:
@@ -124,10 +143,31 @@ class Gateway:
         names = self._resolve_names(model, cfg)
         if not names:
             raise GatewayError(503, ERROR_ALL_LANES)
-        try:
-            return await self.upstream.complete(payload, names, stream=stream)
-        except UpstreamError:
-            raise GatewayError(503, ERROR_ALL_LANES) from None
+        last: Exception | None = None
+        for name in names:
+            if is_iii_model(name):
+                if not self.iii.enabled():
+                    continue
+                model_id = self.iii.catalog.resolve_id(name)
+                if not model_id:
+                    continue
+                try:
+                    result = await self.iii.engine.complete(canonical_iii(model_id), payload, stream=stream)
+                    return result  # type: ignore[return-value]
+                except IiiError as exc:
+                    last = exc
+                    continue
+                except Exception as exc:  # never let one lane take the gateway down
+                    last = exc
+                    continue
+            try:
+                result = await self.upstream.complete(payload, [name], stream=stream)
+                return result
+            except UpstreamError as exc:
+                last = exc
+                continue
+        del last
+        raise GatewayError(503, ERROR_ALL_LANES)
 
     # ------------------------------------------------------------- handlers
     async def handle_models(self, request: web.Request) -> web.Response:
@@ -287,12 +327,29 @@ class Gateway:
         await _sse(resp, "message_stop", {"type": "message_stop"})
 
     async def handle_health(self, request: web.Request) -> web.Response:
-        return web.Response(text=_compact({"status": "ok", "version": __version__}), content_type="application/json")
+        info: dict[str, Any] = {"status": "ok", "version": __version__}
+        if self.iii.enabled():
+            try:
+                h = await self.iii.engine.health()
+                info["iii"] = {
+                    "enabled": True,
+                    "cli": bool(h.get("cli_exists")),
+                    "models": int((h.get("models") or {}).get("count") or 0),
+                    "exits": [{"url": e.get("url"), "up": bool(e.get("up"))} for e in h.get("exits", [])],
+                    "stats": h.get("stats", {}),
+                    "cooldowns": h.get("cooldowns", {}),
+                }
+            except Exception as exc:
+                info["iii"] = {"enabled": True, "error": str(exc)[:200]}
+        else:
+            info["iii"] = {"enabled": False}
+        return web.Response(text=_compact(info), content_type="application/json")
 
     # --------------------------------------------------------------- lifecycle
     async def on_startup(self, app: web.Application) -> None:
         self.pool.ensure_file()
         cfg = self.config()
+        await self.iii.startup()
         if cfg.farming_enabled:
             self.farm_task = asyncio.create_task(self.farmer.run_forever(), name="gretong-farm")
 
@@ -304,13 +361,14 @@ class Gateway:
                 await self.farm_task
             except Exception:
                 pass
+        await self.iii.shutdown()
 
 
 GATEWAY_KEY = web.AppKey("gateway", Gateway)
 
 
-def create_app(config: Config | None = None) -> web.Application:
-    gateway = Gateway(config)
+def create_app(config: Config | None = None, iii_runtime: IiiRuntime | None = None) -> web.Application:
+    gateway = Gateway(config, iii_runtime)
     app = web.Application(client_max_size=32 * 1024 * 1024)
     app[GATEWAY_KEY] = gateway
     app.on_startup.append(gateway.on_startup)

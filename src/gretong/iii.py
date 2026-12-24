@@ -1,0 +1,1335 @@
+"""Native III engine: free opencode.ai models driven through the III CLI.
+
+The old standalone relay (``C:\\opencode\\relay.py``) hard-coded 12 model
+names and shelled out to ``opencode-cli.exe`` per request through two
+Psiphon exits.  This module keeps the working mechanism but rebuilds it as a
+proper, async, self-contained part of gretong:
+
+* **Dynamic model catalog** — ``store/iii-models.json`` is refreshed from
+  ``https://opencode.ai/inference/openai/v1/models`` (free chat models with
+  zero text price) and intersected with the models the installed CLI actually
+  advertises (``opencode-cli.exe --standalone models``).  Nothing is pinned
+  except as an offline fallback.
+* **Exit routing** — direct first, then a round-robin over the configured
+  psiphon exits, with per-route cooldowns, dead-exit detection and immediate
+  failover.  Exits that keep failing cool down instead of being hammered.
+* **Async streaming** — stdout JSON events from the CLI are parsed line by
+  line and re-emitted as OpenAI ``chat.completion.chunk`` SSE events, so both
+  the native gateway (``/v1/chat/completions``, ``/v1/messages``) and the
+  drop-in standalone relay (``gretong iii-relay``) stream properly.
+* **Observability** — request/attempt counters, last error, exit health and
+  catalog freshness are exposed through ``gretong iii status`` and ``/health``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, AsyncIterator, Awaitable, Callable
+from urllib.parse import urlsplit
+
+from . import __version__
+from .paths import ensure_home, home_dir, store_dir
+
+USER_AGENT = f"gretong/{__version__}"
+
+III_PREFIX = "@grt/iii/"
+III_ROOT = "@grt/iii"
+DEFAULT_MODELS_URL = "https://opencode.ai/inference/openai/v1/models"
+DEFAULT_EXITS = ["http://127.0.0.1:8123", "http://127.0.0.1:8125"]
+
+
+def canonical_iii(model_id: str) -> str:
+    """Return the public ``@grt/iii/<id>`` name for a catalog model id."""
+    raw = str(model_id or "").strip()
+    for prefix in (III_PREFIX, "iii/", "opencode/", "oc/"):
+        if raw.startswith(prefix):
+            raw = raw[len(prefix):]
+            break
+    return III_PREFIX + raw.split("#", 1)[0].strip()
+
+
+def is_iii_model(name: str) -> bool:
+    """True for names that belong to the III engine rather than Workers AI."""
+    raw = str(name or "").strip()
+    return (
+        raw in (III_ROOT, "iii")
+        or raw.startswith((III_PREFIX, "iii/", "opencode/", "oc/"))
+    )
+
+# Last-resort names when neither the network nor a cache is available.  They
+# are only suggestions for the CLI; the live catalog replaces them as soon as
+# the first refresh succeeds.
+BUILTIN_FALLBACK_MODELS = [
+    "big-pickle",
+    "mimo-v2.6-flash-free",
+    "deepseek-v4.1-flash-free",
+    "iceman-free",
+    "nemotron-3.5-super-vl-free",
+    "nemotron-3.5-lightning-free",
+    "hy4-flash-free",
+    "muse-ember-1.1-free",
+]
+PREFERRED_DEFAULT_MODELS = [
+    "deepseek-v4.1-flash-free",
+    "mimo-v2.6-flash-free",
+    "big-pickle",
+    "iceman-free",
+]
+FALLBACK_DIRECTIVES = "Reply to the last message. Be direct and useful."
+
+
+class IiiError(RuntimeError):
+    """Raised when no III attempt produced an answer."""
+
+
+@dataclass
+class IiiCompletion:
+    """Result compatible with :class:`gretong.upstream.Completion`."""
+
+    stream: bool
+    data: dict[str, Any] | None = None
+    chunks: AsyncIterator[bytes] | None = None
+    account: Any = None
+    model: str = ""
+
+
+# ------------------------------------------------------------------ config
+def _auto_cli() -> str:
+    env = os.environ.get("III_CLI", "").strip()
+    if env:
+        return os.path.expanduser(env)
+    candidates: list[Path] = []
+    if sys.platform.startswith("win"):
+        candidates.append(Path(r"C:\opencode\opencode-cli.exe"))
+    for name in ("opencode-cli", "opencode", "iii"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(Path(found))
+    for cand in candidates:
+        if cand.exists():
+            return str(cand)
+    return str(candidates[0]) if candidates else ""
+
+
+def _split_exits(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [p.strip() for p in value.split(",") if p.strip()]
+    if isinstance(value, list):
+        return [str(p).strip() for p in value if str(p).strip()]
+    return list(DEFAULT_EXITS)
+
+
+def _bool_env(name: str) -> bool | None:
+    raw = os.environ.get(name)
+    if raw is None:
+        return None
+    return raw.strip().lower() not in ("0", "false", "no", "off", "")
+
+
+@dataclass
+class IiiConfig:
+    enabled: bool | None = None          # None = auto (enabled when the CLI exists)
+    cli: str = ""
+    profile: str = ""
+    work: str = ""
+    exits: list[str] = field(default_factory=lambda: list(DEFAULT_EXITS))
+    timeout_s: int = 900
+    max_parallel: int = 4
+    direct_first: bool = True
+    direct_cooldown_s: float = 60.0
+    exit_cooldown_s: float = 120.0
+    models_url: str = DEFAULT_MODELS_URL
+    models_ttl_s: float = 1800.0
+    verify_cli_models: bool = True
+    cli_probe_timeout_s: float = 30.0
+    default_model: str = ""
+    pinned_models: list[str] = field(default_factory=list)
+    exclude_models: list[str] = field(default_factory=list)
+    strict_models: bool = False
+
+    @classmethod
+    def path(cls) -> Path:
+        return store_dir() / "iii.json"
+
+    @classmethod
+    def load(cls) -> "IiiConfig":
+        ensure_home()
+        raw: dict[str, Any] = {}
+        path = cls.path()
+        if path.exists():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    raw = data
+            except Exception:
+                raw = {}
+        cfg = cls()
+        # File values first.
+        if "enabled" in raw:
+            value = raw.get("enabled")
+            cfg.enabled = None if value is None else bool(value)
+        cfg.cli = str(raw.get("cli") or "")
+        cfg.profile = str(raw.get("profile") or "")
+        cfg.work = str(raw.get("work") or "")
+        if "exits" in raw:
+            cfg.exits = _split_exits(raw.get("exits"))
+        for key, caster in (
+            ("timeout_s", int), ("max_parallel", int), ("direct_cooldown_s", float),
+            ("exit_cooldown_s", float), ("models_ttl_s", float), ("cli_probe_timeout_s", float),
+        ):
+            if raw.get(key) is not None:
+                try:
+                    setattr(cfg, key, caster(raw[key]))
+                except (TypeError, ValueError):
+                    pass
+        for key in ("direct_first", "verify_cli_models", "strict_models"):
+            if key in raw:
+                setattr(cfg, key, bool(raw[key]))
+        for key in ("models_url", "default_model"):
+            if raw.get(key):
+                setattr(cfg, key, str(raw[key]))
+        for key in ("pinned_models", "exclude_models"):
+            if isinstance(raw.get(key), list):
+                setattr(cfg, key, [str(x).strip() for x in raw[key] if str(x).strip()])
+
+        # Environment overrides (same names as the legacy relay where possible).
+        if os.environ.get("III_CLI"):
+            cfg.cli = os.environ["III_CLI"]
+        if os.environ.get("III_PROFILE"):
+            cfg.profile = os.environ["III_PROFILE"]
+        if os.environ.get("III_WORK"):
+            cfg.work = os.environ["III_WORK"]
+        if os.environ.get("III_EXITS") is not None:
+            cfg.exits = _split_exits(os.environ.get("III_EXITS", ""))
+        if os.environ.get("III_TIMEOUT"):
+            try:
+                cfg.timeout_s = int(os.environ["III_TIMEOUT"])
+            except ValueError:
+                pass
+        if os.environ.get("III_MAX_PARALLEL"):
+            try:
+                cfg.max_parallel = max(1, int(os.environ["III_MAX_PARALLEL"]))
+            except ValueError:
+                pass
+        if os.environ.get("III_MODELS_URL"):
+            cfg.models_url = os.environ["III_MODELS_URL"]
+        if os.environ.get("III_MODELS_TTL"):
+            try:
+                cfg.models_ttl_s = float(os.environ["III_MODELS_TTL"])
+            except ValueError:
+                pass
+        for key, env_name in (("direct_first", "III_DIRECT_FIRST"), ("verify_cli_models", "III_VERIFY_CLI_MODELS"), ("strict_models", "III_STRICT_MODELS")):
+            parsed = _bool_env(env_name)
+            if parsed is not None:
+                setattr(cfg, key, parsed)
+        if _bool_env("III_DISABLED"):
+            cfg.enabled = False
+
+        if not cfg.cli:
+            cfg.cli = _auto_cli()
+        cli_dir = Path(cfg.cli).expanduser().parent if cfg.cli else None
+        if not cfg.profile:
+            sibling = cli_dir / "profile" if cli_dir else None
+            cfg.profile = str(sibling) if sibling and sibling.exists() else str(home_dir() / "iii-profile")
+        if not cfg.work:
+            sibling = cli_dir / "work" if cli_dir else None
+            cfg.work = str(sibling) if sibling and sibling.exists() else str(home_dir() / "iii-work")
+        cfg.exits = [e for e in cfg.exits]
+        cfg.max_parallel = max(1, int(cfg.max_parallel or 1))
+        cfg.timeout_s = max(5, int(cfg.timeout_s or 900))
+        return cfg
+
+    @property
+    def cli_exists(self) -> bool:
+        return bool(self.cli) and Path(self.cli).expanduser().exists()
+
+    @property
+    def effective_enabled(self) -> bool:
+        if self.enabled is None:
+            return self.cli_exists
+        return bool(self.enabled)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "cli": self.cli,
+            "profile": self.profile,
+            "work": self.work,
+            "exits": list(self.exits),
+            "timeout_s": self.timeout_s,
+            "max_parallel": self.max_parallel,
+            "direct_first": self.direct_first,
+            "direct_cooldown_s": self.direct_cooldown_s,
+            "exit_cooldown_s": self.exit_cooldown_s,
+            "models_url": self.models_url,
+            "models_ttl_s": self.models_ttl_s,
+            "verify_cli_models": self.verify_cli_models,
+            "cli_probe_timeout_s": self.cli_probe_timeout_s,
+            "default_model": self.default_model,
+            "pinned_models": list(self.pinned_models),
+            "exclude_models": list(self.exclude_models),
+            "strict_models": self.strict_models,
+        }
+
+    def save(self) -> None:
+        ensure_home()
+        path = self.path()
+        # Persist the effective values; environment variables continue to win on load.
+        data = json.dumps(self.to_dict(), indent=2, ensure_ascii=False)
+        fd, tmp = tempfile.mkstemp(prefix=".iii-", suffix=".json", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(data + "\n")
+            os.replace(tmp, path)
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+# ----------------------------------------------------------------- catalog
+@dataclass
+class IiiModel:
+    id: str
+    name: str = ""
+    type: str = "chat"
+    context: int = 0
+    max_output: int = 0
+    apis: list[str] = field(default_factory=list)
+    recommended_api: str = ""
+    modalities: list[str] = field(default_factory=list)
+    reasoning: bool = False
+    tools: bool = False
+    source: str = "upstream"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id, "name": self.name or self.id, "type": self.type,
+            "context": self.context, "max_output": self.max_output, "apis": list(self.apis),
+            "recommended_api": self.recommended_api, "modalities": list(self.modalities),
+            "reasoning": self.reasoning, "tools": self.tools, "source": self.source,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> "IiiModel":
+        return cls(
+            id=str(raw.get("id") or ""),
+            name=str(raw.get("name") or raw.get("id") or ""),
+            type=str(raw.get("type") or "chat"),
+            context=int(raw.get("context") or 0),
+            max_output=int(raw.get("max_output") or 0),
+            apis=[str(a) for a in raw.get("apis") or []],
+            recommended_api=str(raw.get("recommended_api") or ""),
+            modalities=[str(m) for m in raw.get("modalities") or []],
+            reasoning=bool(raw.get("reasoning")),
+            tools=bool(raw.get("tools")),
+            source=str(raw.get("source") or "upstream"),
+        )
+
+    @property
+    def public_id(self) -> str:
+        return III_PREFIX + self.id
+
+
+def _price(value: Any) -> float:
+    if isinstance(value, dict):
+        raw = value.get("price")
+        try:
+            return float(raw) if raw is not None else 0.0
+        except (TypeError, ValueError):
+            return 0.0
+    try:
+        return float(value) if value is not None else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def parse_free_models(payload: Any) -> list[IiiModel]:
+    """Select free chat models from an opencode.ai ``/models`` payload.
+
+    A model qualifies when it is a chat model with zero text input/output
+    price and exposes either the OpenAI chat-completions or responses API
+    (the III CLI can drive both; e.g. ``muse-ember-1.1-free`` uses
+    ``responses``).
+    """
+    items: list[Any] = []
+    if isinstance(payload, dict):
+        for key in ("data", "models", "result"):
+            if isinstance(payload.get(key), list):
+                items = payload[key]
+                break
+    elif isinstance(payload, list):
+        items = payload
+    out: list[IiiModel] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") or "").strip()
+        if not mid or mid in seen:
+            continue
+        if str(item.get("type") or "chat") != "chat":
+            continue
+        cost = ((item.get("cost") or {}).get("text") or {}) if isinstance(item.get("cost"), dict) else {}
+        if _price(cost.get("input")) > 0 or _price(cost.get("output")) > 0:
+            continue
+        api = item.get("api") if isinstance(item.get("api"), dict) else {}
+        apis = [str(k) for k in api.keys()]
+        if not any(a in ("chat-completions", "responses") for a in apis):
+            continue
+        caps = item.get("capabilities") if isinstance(item.get("capabilities"), dict) else {}
+        limit = item.get("limit") if isinstance(item.get("limit"), dict) else {}
+        modalities = item.get("modalities") if isinstance(item.get("modalities"), dict) else {}
+        tools_cap = caps.get("tools")
+        out.append(IiiModel(
+            id=mid,
+            name=str(item.get("name") or mid),
+            type="chat",
+            context=int(limit.get("context") or 0),
+            max_output=int(limit.get("output") or 0),
+            apis=apis,
+            recommended_api=str(item.get("recommended_api") or ""),
+            modalities=[str(m) for m in (modalities.get("input") or [])],
+            reasoning=bool(isinstance(caps.get("reasoning"), dict) and caps["reasoning"].get("supported", True)),
+            tools=bool(isinstance(tools_cap, dict) and tools_cap.get("supported")) or bool(tools_cap is True),
+            source="upstream",
+        ))
+        seen.add(mid)
+    return out
+
+
+def parse_cli_models(text: str) -> list[str]:
+    """Parse ``opencode-cli models`` output into bare model ids."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line.startswith("opencode/"):
+            continue
+        mid = line[len("opencode/"):].strip()
+        if mid and mid not in seen:
+            seen.add(mid)
+            out.append(mid)
+    return out
+
+
+def _fetch_json_sync(url: str) -> Any:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        if getattr(resp, "status", 200) >= 400:
+            raise IiiError(f"model feed answered {resp.status}")
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+async def default_fetcher(url: str) -> Any:
+    """Fetch the model feed using the standard library only."""
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(_fetch_json_sync, url), timeout=25.0)
+    except asyncio.TimeoutError:
+        raise IiiError("model feed timed out") from None
+
+
+async def default_cli_lister(cfg: IiiConfig) -> list[str] | None:
+    if not cfg.cli_exists:
+        return None
+    env = build_env(cfg, None)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            cfg.cli, "--standalone", "models",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+    except Exception:
+        return None
+    try:
+        stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=max(5.0, float(cfg.cli_probe_timeout_s)))
+    except asyncio.TimeoutError:
+        _kill(proc)
+        return None
+    except Exception:
+        _kill(proc)
+        return None
+    text = (stdout or b"").decode("utf-8", "replace")
+    listed = parse_cli_models(text)
+    return listed or None
+
+
+class IiiCatalog:
+    """Dynamic free-model catalog with disk cache."""
+
+    def __init__(
+        self,
+        cache_path: Path | None = None,
+        config_loader: Callable[[], IiiConfig] | None = None,
+        fetcher: Callable[[str], Awaitable[Any]] | None = None,
+        cli_lister: Callable[[IiiConfig], Awaitable[list[str] | None]] | None = None,
+    ) -> None:
+        ensure_home()
+        self.cache_path = cache_path or (store_dir() / "iii-models.json")
+        self.config_loader = config_loader or IiiConfig.load
+        self.fetcher = fetcher or default_fetcher
+        self.cli_lister = cli_lister or default_cli_lister
+        self._lock = asyncio.Lock()
+        self._cache: dict[str, Any] | None = None
+        self.last_refresh_error: str = ""
+        self.last_refresh_s: float = 0.0
+
+    # ------------------------------------------------------------- cache io
+    def load_cache(self) -> dict[str, Any]:
+        if self._cache is not None:
+            return self._cache
+        if self.cache_path.exists():
+            try:
+                raw = json.loads(self.cache_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    self._cache = raw
+                    return raw
+            except Exception:
+                pass
+        self._cache = {}
+        return self._cache
+
+    def _write_cache(self, data: dict[str, Any]) -> None:
+        self._cache = data
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".iii-models-", suffix=".json", dir=str(self.cache_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, separators=(",", ":"), ensure_ascii=False)
+            os.replace(tmp, self.cache_path)
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+    def invalidate(self) -> None:
+        self._cache = None
+
+    # -------------------------------------------------------------- queries
+    def has_cache(self) -> bool:
+        return isinstance(self.load_cache().get("models"), list) and bool(self.load_cache().get("fetched_at"))
+
+    def _raw_models(self) -> list[IiiModel]:
+        cache = self.load_cache()
+        items = cache.get("models")
+        if isinstance(items, list) and cache.get("fetched_at"):
+            return [IiiModel.from_dict(x) for x in items if isinstance(x, dict) and x.get("id")]
+        # Last resort: builtin names, marked as fallback.
+        return [IiiModel(id=mid, name=mid, source="fallback") for mid in BUILTIN_FALLBACK_MODELS]
+
+    def models(self) -> list[IiiModel]:
+        cfg = self.config_loader()
+        excluded = set(cfg.exclude_models)
+        return [m for m in self._raw_models() if m.id not in excluded]
+
+    def ids(self) -> list[str]:
+        return [m.id for m in self.models()]
+
+    def get(self, model_id: str) -> IiiModel | None:
+        for model in self.models():
+            if model.id == model_id:
+                return model
+        return None
+
+    def describe(self) -> dict[str, Any]:
+        cache = self.load_cache()
+        fetched = float(cache.get("fetched_at") or 0)
+        ttl = float(self.config_loader().models_ttl_s or 1800)
+        return {
+            "count": len(self.models()),
+            "source": str(cache.get("source") or "fallback"),
+            "fetched_at": fetched,
+            "age_s": int(time.time() - fetched) if fetched else None,
+            "stale": (not fetched) or (time.time() - fetched) > ttl,
+            "candidates": int(cache.get("candidates") or 0),
+            "cli_checked_at": float(cache.get("cli_checked_at") or 0) or None,
+            "cli_models": list(cache.get("cli_models") or []),
+            "last_error": self.last_refresh_error,
+        }
+
+    def resolve_id(self, name: str) -> str | None:
+        """Resolve a user supplied model name to a catalog id.
+
+        Accepts ``@grt/iii/<id>``, ``iii/<id>``, ``opencode/<id>``, ``oc/<id>``
+        and bare ids; ``#tag`` suffixes are ignored.  An empty remainder means
+        "the default model".  Ambiguous or unknown names return ``None``.
+        """
+        raw = str(name or "").strip()
+        if raw in (III_ROOT, "iii"):
+            raw = ""
+        else:
+            for prefix in (III_PREFIX, "iii/", "opencode/", "oc/"):
+                if raw.startswith(prefix):
+                    raw = raw[len(prefix):]
+                    break
+        raw = raw.split("#", 1)[0].strip()
+        models = self.models()
+        if not raw:
+            return self.default_id()
+        for model in models:
+            if model.id == raw:
+                return model.id
+        for model in models:
+            if model.id.endswith(raw) or raw.endswith(model.id):
+                return model.id
+        return None
+
+    def fuzzy_id(self, name: str) -> str | None:
+        """Best-effort match for a stale or abbreviated model id.
+
+        Used by the standalone relay so combos that still mention a removed
+        model name keep working (e.g. ``deepseek-v4.1-flash-1214-free`` ->
+        ``deepseek-v4.1-flash-free``).  Requires at least two shared name
+        tokens (or the same model family) to avoid matching unrelated models.
+        """
+        raw = str(name or "").strip()
+        for prefix in (III_PREFIX, "iii/", "opencode/", "oc/"):
+            if raw.startswith(prefix):
+                raw = raw[len(prefix):]
+                break
+        raw = raw.split("#", 1)[0].strip().lower()
+        if not raw:
+            return None
+        stop = {"free", "latest", "chat", "model", "v1", "v2"}
+        tokens = [t for t in re.split(r"[^a-z0-9]+", raw) if t and t not in stop]
+        if not tokens:
+            return None
+        best: str | None = None
+        best_score = 0
+        for model in self.models():
+            mtokens = [t for t in re.split(r"[^a-z0-9]+", model.id.lower()) if t and t not in stop]
+            if not mtokens:
+                continue
+            shared = set(tokens) & set(mtokens)
+            if mtokens[0] != tokens[0] and len(shared) < 2:
+                continue
+            score = len(shared) * 10
+            if mtokens[0] == tokens[0]:
+                score += 15
+            score -= abs(len(tokens) - len(mtokens))
+            if score > best_score:
+                best_score = score
+                best = model.id
+        return best if best_score >= 20 else None
+
+    def default_id(self) -> str | None:
+        cfg = self.config_loader()
+        models = self.models()
+        ids = [m.id for m in models]
+        if not ids:
+            return None
+        wanted = (cfg.default_model or "").strip()
+        if wanted:
+            if wanted in ids:
+                return wanted
+            for mid in ids:
+                if mid.endswith(wanted) or wanted.endswith(mid):
+                    return mid
+        for pref in PREFERRED_DEFAULT_MODELS:
+            if pref in ids:
+                return pref
+        return ids[0]
+
+    # ------------------------------------------------------------- refresh
+    async def ensure_loaded(self) -> None:
+        if self.has_cache():
+            return
+        try:
+            await self.refresh(force=False)
+        except Exception:
+            pass
+
+    async def refresh_if_stale(self) -> bool:
+        cache = self.load_cache()
+        fetched = float(cache.get("fetched_at") or 0)
+        ttl = float(self.config_loader().models_ttl_s or 1800)
+        if fetched and (time.time() - fetched) < ttl:
+            return False
+        return await self.refresh(force=False)
+
+    async def refresh(self, force: bool = False) -> bool:
+        """Fetch the live catalog; returns True when the feed was read."""
+        async with self._lock:
+            cfg = self.config_loader()
+            started = time.time()
+            cache = self.load_cache()
+            fetched = float(cache.get("fetched_at") or 0)
+            if not force and fetched and (time.time() - fetched) < float(cfg.models_ttl_s or 1800) and cache.get("models"):
+                return True
+            # 1. Upstream feed
+            candidates: list[IiiModel] | None
+            try:
+                payload = await self.fetcher(cfg.models_url)
+                candidates = parse_free_models(payload)
+                if not candidates:
+                    raise IiiError("model feed listed no free chat models")
+                self.last_refresh_error = ""
+            except Exception as exc:
+                candidates = None
+                self.last_refresh_error = f"{exc.__class__.__name__}: {exc}"[:200]
+            # 2. CLI advertised models (cached if the probe fails)
+            cli_models: list[str] = [str(m) for m in (cache.get("cli_models") or [])]
+            cli_checked_at = float(cache.get("cli_checked_at") or 0)
+            if cfg.verify_cli_models:
+                try:
+                    listed = await self.cli_lister(cfg)
+                except Exception:
+                    listed = None
+                if listed:
+                    cli_models = listed
+                    cli_checked_at = time.time()
+            self.last_refresh_s = time.time() - started
+            if candidates is None:
+                # Offline: keep the previous cache untouched.
+                return False
+            cli_set = set(cli_models) if (cfg.verify_cli_models and cli_models) else None
+            selected: list[IiiModel] = []
+            seen: set[str] = set()
+            for model in candidates:
+                if cli_set is not None and model.id not in cli_set:
+                    continue
+                if model.id not in seen:
+                    selected.append(model)
+                    seen.add(model.id)
+            # Pinned models can add entries the feed/cli did not report.
+            for raw_id in cfg.pinned_models:
+                mid = raw_id.strip()
+                for prefix in (III_PREFIX, "iii/", "opencode/"):
+                    if mid.startswith(prefix):
+                        mid = mid[len(prefix):]
+                mid = mid.split("#", 1)[0]
+                if mid and mid not in seen:
+                    match = next((m for m in candidates if m.id == mid), None)
+                    selected.append(match or IiiModel(id=mid, name=mid, source="pinned"))
+                    seen.add(mid)
+            # Keep the manual default visible even if filtered out.
+            data = {
+                "fetched_at": time.time(),
+                "source": cfg.models_url,
+                "candidates": len(candidates),
+                "cli_checked_at": cli_checked_at or None,
+                "cli_models": cli_models,
+                "models": [m.to_dict() for m in selected],
+            }
+            self._write_cache(data)
+            return True
+
+
+# ------------------------------------------------------------------ prompt
+def build_prompt(messages: Any) -> str:
+    """Fold an OpenAI-style message list into the single task the CLI takes."""
+    system: list[str] = []
+    turns: list[tuple[str, str]] = []
+    for msg in messages if isinstance(messages, list) else []:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user").lower()
+        content = msg.get("content")
+        if isinstance(content, list):
+            bits: list[str] = []
+            for part in content:
+                if isinstance(part, dict):
+                    if part.get("type") == "text":
+                        bits.append(str(part.get("text") or ""))
+                    elif part.get("type") == "image_url":
+                        bits.append("[image]")
+                else:
+                    bits.append(str(part))
+            content = "\n".join(b for b in bits if b)
+        if not isinstance(content, str):
+            try:
+                content = json.dumps(content, ensure_ascii=False)
+            except Exception:
+                content = str(content)
+        if role in ("system", "developer"):
+            system.append(content)
+        elif role == "tool":
+            turns.append(("TOOL", content))
+        elif role == "assistant":
+            turns.append(("ASSISTANT", content))
+        else:
+            turns.append(("USER", content))
+    out: list[str] = []
+    if system:
+        out.append("SYSTEM INSTRUCTIONS:\n" + "\n\n".join(system))
+    for role, content in turns:
+        out.append(f"{role}:\n{content}")
+    out.append(FALLBACK_DIRECTIVES)
+    return "\n\n".join(out)
+
+
+def build_command(cfg: IiiConfig, model_id: str) -> list[str]:
+    return [
+        cfg.cli, "run", "--standalone", "--format", "json",
+        "--model", f"opencode/{model_id}", "--auto",
+    ]
+
+
+def build_env(cfg: IiiConfig, proxy: str | None) -> dict[str, str]:
+    env = dict(os.environ)
+    env["USERPROFILE"] = cfg.profile
+    env["HOME"] = cfg.profile
+    env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
+    if proxy:
+        env["HTTPS_PROXY"] = proxy
+        env["HTTP_PROXY"] = proxy
+        env["ALL_PROXY"] = proxy
+    else:
+        for key in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"):
+            env.pop(key, None)
+    env["NO_PROXY"] = "127.0.0.1,localhost"
+    return env
+
+
+def _route_key(proxy: str | None) -> str:
+    return proxy or "direct"
+
+
+def _kill(proc: asyncio.subprocess.Process) -> None:
+    try:
+        if proc.returncode is None:
+            proc.kill()
+    except Exception:
+        pass
+
+
+# ------------------------------------------------------------------ engine
+@dataclass
+class IiiResult:
+    text: str
+    error: str = ""
+    tokens_in: int = 0
+    tokens_out: int = 0
+    finish_reason: str = "stop"
+    proxy: str | None = None
+    duration_s: float = 0.0
+
+
+AttemptEvent = tuple[str, Any]
+AttemptFn = Callable[[IiiConfig, str, str, str | None], AsyncIterator[AttemptEvent]]
+
+
+async def run_cli_attempt(cfg: IiiConfig, prompt: str, model_id: str, proxy: str | None) -> AsyncIterator[AttemptEvent]:
+    """Run one CLI attempt, yielding ``text`` / ``error`` / ``usage`` events."""
+    cmd = build_command(cfg, model_id)
+    env = build_env(cfg, proxy)
+    work = cfg.work
+    try:
+        Path(work).mkdir(parents=True, exist_ok=True)
+    except OSError:
+        work = str(home_dir())
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            cwd=work,
+            env=env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError:
+        yield ("error", "no III CLI found")
+        return
+    except Exception as exc:
+        yield ("error", f"could not start the III CLI: {exc.__class__.__name__}")
+        return
+
+    async def _feed() -> None:
+        try:
+            assert proc.stdin is not None
+            proc.stdin.write(prompt.encode("utf-8", "replace"))
+            await proc.stdin.drain()
+        except Exception:
+            pass
+        finally:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except Exception:
+                pass
+
+    feed_task = asyncio.create_task(_feed())
+    stderr_task = asyncio.create_task(proc.stderr.read() if proc.stderr is not None else _empty_bytes())
+    saw_error = ""
+    saw_text = False
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + float(cfg.timeout_s)
+    try:
+        assert proc.stdout is not None
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError
+            raw = await asyncio.wait_for(proc.stdout.readline(), timeout=remaining)
+            if not raw:
+                break
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                event = json.loads(line)
+            except Exception:
+                continue
+            kind = event.get("type")
+            if kind == "text":
+                part = event.get("part") or {}
+                text = part.get("text")
+                if isinstance(text, str) and text:
+                    saw_text = True
+                    yield ("text", text)
+            elif kind == "error":
+                err = event.get("error") or event
+                message = str(err.get("message") if isinstance(err, dict) else err)
+                saw_error = message or "upstream error"
+                yield ("error", saw_error)
+            elif kind == "step_finish":
+                part = event.get("part") or {}
+                tokens = part.get("tokens") if isinstance(part.get("tokens"), dict) else {}
+                reason = str(part.get("reason") or "stop")
+                yield ("usage", {"input": int(tokens.get("input") or 0), "output": int(tokens.get("output") or 0), "reason": reason})
+        remaining = max(1.0, deadline - loop.time())
+        await asyncio.wait_for(proc.wait(), timeout=remaining)
+    except asyncio.TimeoutError:
+        _kill(proc)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5)
+        except Exception:
+            pass
+        yield ("error", f"timeout after {cfg.timeout_s}s")
+    finally:
+        feed_task.cancel()
+        try:
+            stderr_raw = await asyncio.wait_for(stderr_task, timeout=5)
+        except Exception:
+            stderr_task.cancel()
+            stderr_raw = b""
+        if not saw_text and not saw_error:
+            tail = (stderr_raw or b"").decode("utf-8", "replace").strip()
+            if tail:
+                yield ("error", tail.splitlines()[-1][:300])
+        if proc.returncode is None:
+            _kill(proc)
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+
+
+async def _empty_bytes() -> bytes:
+    return b""
+
+
+class IiiEngine:
+    """Routes requests over direct + psiphon exits and streams CLI output."""
+
+    def __init__(
+        self,
+        catalog: IiiCatalog | None = None,
+        config_loader: Callable[[], IiiConfig] | None = None,
+        attempt_fn: AttemptFn | None = None,
+    ) -> None:
+        self.catalog = catalog or IiiCatalog()
+        self.config_loader = config_loader or IiiConfig.load
+        self.attempt_fn = attempt_fn or run_cli_attempt
+        self._cooldowns: dict[str, float] = {}
+        self._cooldown_reasons: dict[str, str] = {}
+        self._exit_cursor = 0
+        self._lock = threading.Lock()
+        self._sem: tuple[int, asyncio.Semaphore] | None = None
+        self._probe_cache: dict[str, tuple[float, bool]] = {}
+        self.stats = {"requests": 0, "ok": 0, "failed": 0, "active": 0, "attempts": 0}
+
+    def _semaphore(self, cfg: IiiConfig) -> asyncio.Semaphore:
+        limit = max(1, int(cfg.max_parallel or 1))
+        if self._sem is None or self._sem[0] != limit:
+            self._sem = (limit, asyncio.Semaphore(limit))
+        return self._sem[1]
+
+    # ------------------------------------------------------------ routing
+    def route_plan(self, cfg: IiiConfig, skip: set[str] | None = None) -> list[str | None]:
+        now = time.time()
+        skip = skip or set()
+        proxies: list[str] = []
+        with self._lock:
+            exits = list(cfg.exits)
+            if exits:
+                start = self._exit_cursor % len(exits)
+                self._exit_cursor = (start + 1) % len(exits)
+                proxies = exits[start:] + exits[:start]
+        order: list[str | None] = []
+        if cfg.direct_first:
+            order.append(None)
+        order.extend(proxies)
+        if not cfg.direct_first:
+            order.append(None)
+        plan: list[str | None] = []
+        for proxy in order:
+            key = _route_key(proxy)
+            if key in skip:
+                continue
+            if self._cooldowns.get(key, 0.0) > now:
+                continue
+            if proxy is not None:
+                host, port = _host_port(proxy)
+                cached = self._probe_cache.get(key)
+                if cached and cached[0] > now and not cached[1]:
+                    continue
+            plan.append(proxy)
+        return plan
+
+    async def _tcp_alive(self, proxy: str, timeout: float = 2.0) -> bool:
+        host, port = _host_port(proxy)
+        if not host:
+            return False
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=timeout)
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            del reader
+            return True
+        except Exception:
+            return False
+
+    async def _usable_plan(self, cfg: IiiConfig) -> list[str | None]:
+        """Route plan with a quick TCP liveness check on proxy exits."""
+        plan = self.route_plan(cfg)
+        alive: list[str | None] = []
+        now = time.time()
+        for proxy in plan:
+            if proxy is None:
+                alive.append(None)
+                continue
+            key = _route_key(proxy)
+            cached = self._probe_cache.get(key)
+            if cached and cached[0] > now:
+                ok = cached[1]
+            else:
+                ok = await self._tcp_alive(proxy)
+                self._probe_cache[key] = (now + 10.0, ok)
+            if ok:
+                alive.append(proxy)
+            else:
+                self._cooldown_reasons[key] = "exit is not reachable"
+        return alive
+
+    def _mark_failure(self, cfg: IiiConfig, proxy: str | None, reason: str, retry_after: float | None = None) -> None:
+        key = _route_key(proxy)
+        seconds = retry_after if retry_after is not None else (cfg.exit_cooldown_s if proxy else cfg.direct_cooldown_s)
+        self._cooldowns[key] = time.time() + max(1.0, float(seconds))
+        self._cooldown_reasons[key] = reason[:200]
+
+    def _mark_success(self, proxy: str | None) -> None:
+        key = _route_key(proxy)
+        self._cooldowns.pop(key, None)
+        self._cooldown_reasons.pop(key, None)
+
+    def cooldowns(self) -> dict[str, dict[str, Any]]:
+        now = time.time()
+        out: dict[str, dict[str, Any]] = {}
+        for key, until in self._cooldowns.items():
+            if until > now:
+                out[key] = {"seconds_remaining": round(until - now, 1), "reason": self._cooldown_reasons.get(key, "")}
+        return out
+
+    async def _consume(self, cfg: IiiConfig, prompt: str, model_id: str, proxy: str | None) -> IiiResult:
+        started = time.time()
+        text = ""
+        error = ""
+        tokens_in = tokens_out = 0
+        reason = "stop"
+        try:
+            async for kind, value in self.attempt_fn(cfg, prompt, model_id, proxy):
+                if kind == "text":
+                    text += str(value)
+                elif kind == "error":
+                    error = str(value)
+                elif kind == "usage" and isinstance(value, dict):
+                    tokens_in = int(value.get("input") or tokens_in)
+                    tokens_out = int(value.get("output") or tokens_out)
+                    if value.get("reason"):
+                        reason = str(value.get("reason") or "stop")
+        except Exception as exc:
+            error = error or f"{exc.__class__.__name__}: {exc}"
+        if text:
+            return IiiResult(text=text, tokens_in=tokens_in, tokens_out=tokens_out, finish_reason=_finish_reason(reason), proxy=proxy, duration_s=time.time() - started)
+        return IiiResult(text="", error=error or "empty answer", proxy=proxy, duration_s=time.time() - started)
+
+    async def complete(self, public_model: str, payload: dict[str, Any], stream: bool = False) -> IiiCompletion:
+        """Produce a completion for an III model (``@grt/iii/<id>``)."""
+        cfg = self.config_loader()
+        if not cfg.effective_enabled:
+            raise IiiError("the III engine is disabled")
+        model_id = self.catalog.resolve_id(public_model)
+        if not model_id:
+            raise IiiError(f"model {public_model} is not in the III catalog")
+        messages = payload.get("messages") if isinstance(payload, dict) else None
+        prompt = build_prompt(messages)
+        self.stats["requests"] += 1
+        plan = await self._usable_plan(cfg)
+        if not plan:
+            self.stats["failed"] += 1
+            raise IiiError("every exit route is cooling down")
+        sem = self._semaphore(cfg)
+        if stream:
+            return await self._complete_stream(cfg, public_model, model_id, prompt, plan, sem)
+        return await self._complete_json(cfg, public_model, model_id, prompt, plan, sem)
+
+    async def _complete_json(self, cfg: IiiConfig, public_model: str, model_id: str, prompt: str, plan: list[str | None], sem: asyncio.Semaphore) -> IiiCompletion:
+        errors: list[str] = []
+        await sem.acquire()
+        self.stats["active"] += 1
+        try:
+            for proxy in plan:
+                self.stats["attempts"] += 1
+                result = await self._consume(cfg, prompt, model_id, proxy)
+                if result.text:
+                    self._mark_success(proxy)
+                    self.stats["ok"] += 1
+                    data = {
+                        "id": "chatcmpl-" + uuid.uuid4().hex[:24],
+                        "object": "chat.completion",
+                        "created": int(time.time()),
+                        "model": public_model,
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": result.text}, "finish_reason": result.finish_reason}],
+                        "usage": {"prompt_tokens": result.tokens_in, "completion_tokens": result.tokens_out, "total_tokens": result.tokens_in + result.tokens_out},
+                    }
+                    return IiiCompletion(stream=False, data=data, model=public_model)
+                self._mark_failure(cfg, proxy, result.error, retry_after=_limit_wait(result.error))
+                errors.append(f"{proxy or 'direct'}: {result.error}")
+        finally:
+            self.stats["active"] -= 1
+            sem.release()
+        self.stats["failed"] += 1
+        raise IiiError("; ".join(errors[-3:]) or "all III attempts failed")
+
+    async def _complete_stream(self, cfg: IiiConfig, public_model: str, model_id: str, prompt: str, plan: list[str | None], sem: asyncio.Semaphore) -> IiiCompletion:
+        errors: list[str] = []
+        await sem.acquire()
+        for proxy in plan:
+            self.stats["attempts"] += 1
+            gen = self.attempt_fn(cfg, prompt, model_id, proxy)
+            first_text: str | None = None
+            usage: dict[str, Any] = {}
+            error = ""
+            exhausted = False
+            try:
+                while True:
+                    try:
+                        kind, value = await gen.__anext__()
+                    except StopAsyncIteration:
+                        exhausted = True
+                        break
+                    if kind == "text" and value:
+                        first_text = str(value)
+                        break
+                    if kind == "error":
+                        error = str(value)
+                    elif kind == "usage" and isinstance(value, dict):
+                        usage = value
+            except Exception as exc:
+                error = error or f"{exc.__class__.__name__}: {exc}"
+                exhausted = True
+            if first_text is None:
+                try:
+                    await gen.aclose()
+                except Exception:
+                    pass
+                self._mark_failure(cfg, proxy, error or "empty answer", retry_after=_limit_wait(error))
+                errors.append(f"{proxy or 'direct'}: {error or 'empty answer'}")
+                continue
+            # We have a first text part: commit to this attempt and stream the rest.
+            self._mark_success(proxy)
+            self.stats["ok"] += 1
+            self.stats["active"] += 1
+            completion_id = "chatcmpl-" + uuid.uuid4().hex[:24]
+            created = int(time.time())
+
+            def chunk(delta: dict[str, Any], finish: str | None = None) -> bytes:
+                obj = {
+                    "id": completion_id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": public_model,
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+                }
+                return f"data: {json.dumps(obj, separators=(',', ':'), ensure_ascii=False)}\n\n".encode("utf-8")
+
+            async def sse() -> AsyncIterator[bytes]:
+                finish_reason = "stop"
+                try:
+                    yield chunk({"role": "assistant", "content": ""})
+                    yield chunk({"content": first_text})
+                    stream_error = ""
+                    if not exhausted:
+                        try:
+                            async for kind, value in gen:
+                                if kind == "text" and value:
+                                    yield chunk({"content": str(value)})
+                                elif kind == "error":
+                                    stream_error = str(value)
+                                elif kind == "usage" and isinstance(value, dict):
+                                    finish_reason = _finish_reason(str(value.get("reason") or "stop"))
+                        except Exception as exc:
+                            stream_error = f"{exc.__class__.__name__}: {exc}"
+                    if stream_error:
+                        payload = {"error": {"type": "upstream_unavailable", "code": "III_STREAM_FAILED", "message": stream_error}}
+                        yield f"data: {json.dumps(payload, separators=(',', ':'))}\n\n".encode("utf-8")
+                    else:
+                        yield chunk({}, finish_reason)
+                        yield b"data: [DONE]\n\n"
+                finally:
+                    try:
+                        await gen.aclose()
+                    except Exception:
+                        pass
+                    self.stats["active"] -= 1
+                    sem.release()
+
+            return IiiCompletion(stream=True, chunks=sse(), model=public_model)
+        sem.release()
+        self.stats["failed"] += 1
+        raise IiiError("; ".join(errors[-3:]) or "all III attempts failed")
+
+    # --------------------------------------------------------------- health
+    async def health(self) -> dict[str, Any]:
+        cfg = self.config_loader()
+        exits: list[dict[str, Any]] = []
+        now = time.time()
+        for url in cfg.exits:
+            host, port = _host_port(url)
+            up = await self._tcp_alive(url)
+            exits.append({"url": url, "up": up, "host": host, "port": port})
+        cooldowns = self.cooldowns()
+        catalog_info = self.catalog.describe()
+        return {
+            "enabled": cfg.effective_enabled,
+            "cli": cfg.cli,
+            "cli_exists": cfg.cli_exists,
+            "profile": cfg.profile,
+            "work": cfg.work,
+            "exits": exits,
+            "cooldowns": cooldowns,
+            "direct_available": now >= self._cooldowns.get("direct", 0.0),
+            "models": catalog_info,
+            "stats": dict(self.stats),
+            "max_parallel": cfg.max_parallel,
+            "timeout_s": cfg.timeout_s,
+        }
+
+    async def test(self, model: str | None = None, proxy: str | None = None) -> dict[str, Any]:
+        """Run a tiny ``say ok`` completion, optionally through one exit."""
+        cfg = self.config_loader()
+        public = model or (III_PREFIX + (self.catalog.default_id() or ""))
+        model_id = self.catalog.resolve_id(public)
+        if not model_id:
+            return {
+                "ok": False,
+                "text": "",
+                "error": f"model {model or '(default)'} is not in the III catalog",
+                "model": None,
+                "proxy": proxy,
+                "duration_s": 0.0,
+            }
+        prompt = build_prompt([{"role": "user", "content": "say ok"}])
+        started = time.time()
+        if proxy is not None:
+            result = await self._consume(cfg, prompt, model_id, proxy)
+        else:
+            plan = await self._usable_plan(cfg)
+            result = IiiResult(text="", error="no route available")
+            for candidate in plan:
+                self.stats["attempts"] += 1
+                result = await self._consume(cfg, prompt, model_id, candidate)
+                if result.text:
+                    self._mark_success(candidate)
+                    break
+                self._mark_failure(cfg, candidate, result.error, retry_after=_limit_wait(result.error))
+        return {
+            "ok": bool(result.text),
+            "text": result.text,
+            "error": result.error,
+            "model": model_id,
+            "proxy": result.proxy,
+            "duration_s": round(time.time() - started, 2),
+        }
+
+
+def _host_port(url: str) -> tuple[str, int]:
+    try:
+        parts = urlsplit(url if "://" in url else "http://" + url)
+        return str(parts.hostname or ""), int(parts.port or (443 if parts.scheme == "https" else 80))
+    except Exception:
+        return "", 0
+
+
+def _finish_reason(reason: str) -> str:
+    return {"stop": "stop", "length": "length", "tool-calls": "tool_calls", "tool_calls": "tool_calls", "error": "stop"}.get(reason, "stop")
+
+
+def _limit_wait(error: str) -> float | None:
+    low = (error or "").lower()
+    if any(word in low for word in ("usage limit", "rate limit", "too many requests", "quota", "free usage")):
+        return 300.0
+    return None
+
+
+# ----------------------------------------------------------------- runtime
+class IiiRuntime:
+    """Bundle shared by the gateway and the standalone relay process."""
+
+    def __init__(self, catalog: IiiCatalog | None = None, engine: IiiEngine | None = None) -> None:
+        self.catalog = catalog or IiiCatalog()
+        self.engine = engine or IiiEngine(self.catalog)
+        self.refresh_task: asyncio.Task[None] | None = None
+
+    def enabled(self) -> bool:
+        return IiiConfig.load().effective_enabled
+
+    async def startup(self) -> None:
+        if not self.enabled():
+            return
+        await self.catalog.ensure_loaded()
+        if self.refresh_task is None:
+            self.refresh_task = asyncio.create_task(self._refresh_loop(), name="gretong-iii-refresh")
+
+    async def _refresh_loop(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(60)
+                try:
+                    if self.enabled():
+                        await self.catalog.refresh_if_stale()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+        except asyncio.CancelledError:
+            return
+
+    async def shutdown(self) -> None:
+        if self.refresh_task is not None:
+            self.refresh_task.cancel()
+            try:
+                await self.refresh_task
+            except Exception:
+                pass
+            self.refresh_task = None

@@ -225,7 +225,8 @@ def clean_model_inputs(models: Iterable[str]) -> list[str]:
     """Normalise user supplied model lists for combos.
 
     Keep ``@grt/`` names and combos as-is; bare names that match a catalog
-    entry are expanded to ``@grt/<short>``.
+    entry are expanded to ``@grt/<short>``.  III aliases (``iii/<id>``,
+    ``opencode/<id>``, ``oc/<id>``) become ``@grt/iii/<id>``.
     """
     offers = Catalog().load()
     out: list[str] = []
@@ -233,7 +234,23 @@ def clean_model_inputs(models: Iterable[str]) -> list[str]:
         name = str(model).strip()
         if not name:
             continue
-        if not name.startswith(PREFIX) and name in offers:
-            name = PREFIX + name
+        if name.startswith(("iii/", "opencode/", "oc/")):
+            inner = name.split("/", 1)[1].split("#", 1)[0].strip()
+            if inner:
+                name = "@grt/iii/" + inner
+            out.append(name)
+            continue
+        if not name.startswith(PREFIX):
+            if name in offers:
+                name = PREFIX + name
+            elif "/" not in name:
+                try:
+                    from .iii import IiiCatalog
+
+                    resolved = IiiCatalog().resolve_id(name)
+                except Exception:
+                    resolved = None
+                if resolved:
+                    name = "@grt/iii/" + resolved
         out.append(name)
     return out

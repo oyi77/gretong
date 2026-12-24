@@ -1,7 +1,8 @@
 # gretong
 
-Local OpenAI- and Anthropic-compatible gateway for free-tier Workers AI models,
-with an encrypted account pool and an automated account farmer.
+Local OpenAI- and Anthropic-compatible gateway for free-tier Workers AI models
+and free opencode.ai models driven through the III CLI, with a dynamic model
+catalog, an encrypted account pool and an automated account farmer.
 
 This repository is a **clean-room Python reimplementation** of the
 closed-source `gretong` v1.0.3 binary originally published at
@@ -38,6 +39,24 @@ available or used.
      Workers AI OpenAI-compatible endpoint (Cloudflare)
        {base}/accounts/{account_id}/ai/v1/chat/completions
 ```
+
+The gateway also exposes the **III engine** (`src/gretong/iii.py`), which drives
+the bundled `opencode-cli.exe` for free opencode.ai models as
+`@grt/iii/<id>` — right next to Workers AI models and inside the same combos:
+
+```
+  @grt/iii/<id> ──▶ III engine (async)
+                      │  dynamic catalog (store/iii-models.json)
+                      │  direct first, then Psiphon exits round-robin
+                      │  per-route cooldowns + TCP liveness probes
+                      ▼
+                opencode-cli.exe run --standalone --format json
+                  --model opencode/<id> --auto     (per request)
+```
+
+The same engine powers a standalone OpenAI-compatible relay
+(`gretong relay --port 30200`), a drop-in replacement for the old static
+`C:\opencode\relay.py` used by 9Router.
 
 The **farmer** (`src/gretong/farmer.py`) runs in the background while the
 gateway is up and the pool has fewer healthy accounts than the target (4):
@@ -97,7 +116,70 @@ gretong pool add --token cfut_... --account-id <id> [--email ...]
 gretong pool rm ACCOUNT_ID
 gretong pool refresh       refresh the model catalog using a pooled account
 gretong farm [once]        run one farming round in the foreground
+gretong iii [status]       show III engine, catalog, exits, cooldowns and stats
+gretong iii models [--refresh]   list live III models (dynamic catalog)
+gretong iii refresh        refresh the III catalog from opencode.ai + CLI
+gretong iii test [MODEL] [--proxy URL]   run a tiny "say ok" request
+gretong iii on|off|config  enable/disable or print III configuration
+gretong iii set KEY VALUE  update a setting in store/iii.json
+gretong relay [--port N]   run the standalone OpenAI-compatible III relay
+gretong relay start [--port N] | stop | status   manage it in the background
 ```
+
+### III free-model engine
+
+* **Dynamic catalog.** `store/iii-models.json` is fetched from
+  `https://opencode.ai/inference/openai/v1/models` (chat models with zero text
+  price exposing `chat-completions` or `responses`) and intersected with the
+  models the installed CLI advertises (`opencode-cli.exe --standalone models`).
+  Nothing is hard-coded: the builtin list is only an offline fallback.  The
+  catalog refreshes on start, when stale (`III_MODELS_TTL`, default 1800 s) and
+  from the background refresh loop every 60 s.
+* **Naming.** Public names are `@grt/iii/<id>` in `/v1/models`.  Requests also
+  accept `@grt/iii`, `iii/<id>`, `opencode/<id>`, `oc/<id>` and bare ids;
+  `#tag` suffixes are ignored.  The default model is
+  `deepseek-v4.1-flash-free` (then `mimo-v2.6-flash-free`, `big-pickle`,
+  `iceman-free`, otherwise the first live model); override it with
+  `gretong iii set default_model <id>`.
+* **Routing.** Every request tries direct first, then the configured exits in
+  round-robin (`http://127.0.0.1:8123`, `http://127.0.0.1:8125` by default),
+  skipping routes that are cooling down or fail a quick TCP probe.  A failed
+  attempt fails over to the next route; rate-limit errors cool the route down
+  for 300 s, other failures use `direct_cooldown_s` / `exit_cooldown_s`.
+  `III_MAX_PARALLEL` bounds concurrent CLI runs.
+* **Gateway integration.** `GET /v1/models` lists the live `@grt/iii/<id>`
+  models, `POST /v1/chat/completions` (stream and JSON) and
+  `POST /v1/messages` work, combos can mix Workers AI and III members, and
+  `GET /health` includes an `iii` section (CLI, model count, exits, stats,
+  cooldowns).  Unknown `@grt/iii/...` names answer `404 GRT_MODEL_GONE`.
+
+#### Standalone relay (9Router)
+
+`gretong relay --port 30200` (or `python -m gretong relay`) serves the same
+engine without the gateway.  It uses only the Python standard library, so it
+runs under any Python 3.10+:
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/v1/models` | live catalog (`id`, `owned_by: "opencode"`, limits, capabilities) |
+| POST | `/v1/chat/completions` | OpenAI chat completions, stream SSE or JSON; any path ending in `chat/completions` is accepted |
+| GET | `/health` | relay, CLI, exits, model count and stats |
+
+Existing clients that still send stale model names (for example
+`minimax-m3.1-flash-free` or `deepseek-v4.1-flash-1214-free`) are mapped to the
+closest live model, or to the default model; set `III_STRICT_MODELS=1` to
+answer `404` instead.  That keeps the 9Router combo `iii` working even though
+its stored model list predates the current catalog.  Upstream rate limits keep
+the legacy contract: HTTP 429
+`{"error":{"message":"free usage limit reached or the upstream refused the request","type":"rate_limit_error","code":"rate_limit_exceeded",...}}`.
+
+`C:\opencode\relay.py` is now a thin launcher for this module: the service
+command (`python C:\opencode\relay.py --port 30200`) and the `III_CLI`,
+`III_PROFILE`, `III_WORK` layout next to the CLI are unchanged.  The launcher
+reuses `~/.gretong` (so the CLI and relay share `store/iii.json` and the model
+cache) and falls back to `C:\opencode\gretong-home` when that directory is not
+writable for the service account.  Restart the relay service once (as
+administrator) to replace the running legacy process.
 
 ### Combo rotation
 
@@ -158,6 +240,9 @@ Home defaults to `~/.gretong`; override with `GRETONG_HOME`.
 │   ├── key.bin            32-byte pool key (local only)
 │   ├── pool.enc           encrypted account pool (AES-256-GCM)
 │   ├── mail-<slot>.json   refused_at / domains / cooled / quarantined
+│   ├── iii.json           III engine settings (enabled, exits, cooldowns, ...)
+│   ├── iii-models.json    cached dynamic III model catalog
+│   ├── relay.pid / relay.json  background `gretong relay` process
 │   └── burned.json        routes / networks / observed exit IPs
 └── logs/
     ├── serve.out          service stdout + evt-farm-* lines
@@ -186,6 +271,25 @@ Home defaults to `~/.gretong`; override with `GRETONG_HOME`.
 | `GRETONG_MAIL_TIMEOUT` | seconds to wait for confirmation mail (default `120`) |
 | `GRETONG_TEMPAPI_BASE` | base URL of a `/api/v1` temp-mail provider |
 | `GRETONG_SIGNUP_URL` | override sign-up URL (default `https://dash.cloudflare.com/sign-up`) |
+| `III_CLI` | path to the III / opencode CLI (default `C:\opencode\opencode-cli.exe` or `opencode-cli` on PATH) |
+| `III_PROFILE`, `III_WORK` | profile and working directory passed to the CLI |
+| `III_EXITS` | comma-separated exit proxy URLs (default `http://127.0.0.1:8123,http://127.0.0.1:8125`) |
+| `III_TIMEOUT` | per-attempt timeout in seconds (default `900`) |
+| `III_MAX_PARALLEL` | concurrent CLI attempts (default `4`) |
+| `III_MODELS_URL` | model feed for the dynamic catalog |
+| `III_MODELS_TTL` | catalog freshness in seconds (default `1800`) |
+| `III_DIRECT_FIRST` | set `0` to try exits before direct |
+| `III_VERIFY_CLI_MODELS` | set `0` to skip intersecting with the CLI model list |
+| `III_STRICT_MODELS` | set `1` to reject unknown/stale model names instead of falling back |
+| `III_DISABLED` | set `1` to disable the III engine completely |
+| `III_RELAY_PORT`, `III_RELAY_HOST` | defaults for `gretong relay` (default `30200`, `127.0.0.1`) |
+
+Settings in `store/iii.json` (written by `gretong iii set KEY VALUE`):
+`enabled`, `cli`, `profile`, `work`, `exits`, `timeout_s`, `max_parallel`,
+`direct_first`, `direct_cooldown_s`, `exit_cooldown_s`, `models_url`,
+`models_ttl_s`, `verify_cli_models`, `cli_probe_timeout_s`, `default_model`,
+`pinned_models`, `exclude_models`, `strict_models`.  Environment variables win
+over the file.
 
 ## Vault format
 
@@ -274,6 +378,8 @@ src/gretong/
   egress.py     proxies, WARP slots, ipify probes, burn store
   browser.py    Chromium launch + CDP client + DOM helpers
   farmer.py     farm supervisor and sign-up flow
+  iii.py        native III engine: dynamic catalog, routing, CLI streaming
+  relay.py      standalone stdlib OpenAI-compatible III relay
   update.py     release feed cache
   redact.py     secret redaction in logs
 ```

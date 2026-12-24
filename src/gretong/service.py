@@ -280,6 +280,19 @@ def panel_snapshot() -> dict[str, object]:
     egress = Egress()
     stats = pool.stats()
     routes = egress.load_routes()
+    iii_info: dict[str, object] = {}
+    try:
+        from .iii import IiiCatalog, IiiConfig
+
+        iii_cfg = IiiConfig.load()
+        iii_info = {
+            "enabled": iii_cfg.effective_enabled,
+            "cli_exists": iii_cfg.cli_exists,
+            "models": IiiCatalog().describe().get("count", 0),
+            "exits_total": len(iii_cfg.exits),
+        }
+    except Exception:
+        iii_info = {}
     return {
         "version": __version__,
         "port": cfg.port,
@@ -295,6 +308,7 @@ def panel_snapshot() -> dict[str, object]:
         "pool_size": pool.vault.size() if hasattr(pool, "vault") else 0,
         "routes": len(routes),
         "routes_detail": route_summary(routes),
+        "iii": iii_info,
         "slots": SlotStore().load(),
         "home": str(home_dir()),
         "logs": str(logs_dir()),

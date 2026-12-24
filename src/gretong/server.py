@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import time
 import uuid
@@ -20,6 +21,7 @@ from .iii import (
     IiiError,
     IiiRuntime,
     canonical_iii,
+    classify_iii_error,
     is_iii_model,
 )
 from .upstream import Completion, Upstream, UpstreamError, build_payload
@@ -62,20 +64,29 @@ def _compact(payload: Any) -> str:
     return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
 
 
-def _text(status: int, text: str) -> web.Response:
-    return web.Response(status=status, text=text, content_type="text/plain", charset="utf-8")
+def _text(status: int, text: str, headers: dict[str, str] | None = None) -> web.Response:
+    return web.Response(status=status, text=text, content_type="text/plain", charset="utf-8", headers=headers)
 
 
-def _json_error(payload: dict[str, Any], status: int) -> web.Response:
+def _json_error(payload: dict[str, Any], status: int, headers: dict[str, str] | None = None) -> web.Response:
     # The binary serves JSON errors as text/plain bodies.
-    return _text(status, _compact(payload))
+    return _text(status, _compact(payload), headers=headers)
+
+
+def _retry_headers(retry_after_s: float | None) -> dict[str, str] | None:
+    if retry_after_s is None:
+        return None
+    return {"Retry-After": str(max(1, int(math.ceil(float(retry_after_s)))))}
 
 
 class GatewayError(Exception):
-    def __init__(self, status: int, payload: dict[str, Any]) -> None:
+    def __init__(
+        self, status: int, payload: dict[str, Any], retry_after_s: float | None = None
+    ) -> None:
         super().__init__(payload)
         self.status = status
         self.payload = payload
+        self.retry_after_s = retry_after_s
 
 
 class Gateway:
@@ -138,18 +149,45 @@ class Gateway:
                     ids.append(name)
         return ids
 
+    def _fallback_names(self, cfg: Config) -> list[str]:
+        """Validated Workers AI / other non-III models used after III exhaustion."""
+        offers = self.catalog.load()
+        enabled = set(cfg.models or [])
+        out: list[str] = []
+        for raw in cfg.iii_fallback_models or []:
+            name = str(raw or "").strip()
+            if not name:
+                continue
+            if not name.startswith(PREFIX):
+                name = PREFIX + name
+            if is_iii_model(name) or name in out:
+                continue
+            if name not in offers:
+                continue
+            if enabled and name not in enabled:
+                continue
+            out.append(name)
+        return out
+
     async def execute(self, model: str, payload: dict[str, Any], stream: bool) -> Completion:
         cfg = self.config()
         names = self._resolve_names(model, cfg)
         if not names:
             raise GatewayError(503, ERROR_ALL_LANES)
+        candidates = list(names)
+        if any(is_iii_model(name) for name in names):
+            for fallback in self._fallback_names(cfg):
+                if fallback not in candidates:
+                    candidates.append(fallback)
         last: Exception | None = None
-        for name in names:
+        for name in candidates:
             if is_iii_model(name):
                 if not self.iii.enabled():
+                    last = IiiError("the III engine is disabled")
                     continue
                 model_id = self.iii.catalog.resolve_id(name)
                 if not model_id:
+                    last = IiiError(f"model {name} is not in the III catalog")
                     continue
                 try:
                     result = await self.iii.engine.complete(canonical_iii(model_id), payload, stream=stream)
@@ -166,7 +204,20 @@ class Gateway:
             except UpstreamError as exc:
                 last = exc
                 continue
-        del last
+        if isinstance(last, IiiError):
+            status, code, kind, message, retry_after = classify_iii_error(last)
+            raise GatewayError(
+                status,
+                {
+                    "error": {
+                        "type": kind,
+                        "code": code,
+                        "message": message,
+                        "detail": str(last)[:500],
+                    }
+                },
+                retry_after_s=retry_after,
+            )
         raise GatewayError(503, ERROR_ALL_LANES)
 
     # ------------------------------------------------------------- handlers
@@ -206,14 +257,18 @@ class Gateway:
             result = await self.execute(model, payload, stream=stream)
         except GatewayError as exc:
             status, data = exc.status, exc.payload
+            headers = _retry_headers(exc.retry_after_s)
             if "_text" in data:
                 diag_log("chat-error", status=status, latency_ms=int((time.time() - started) * 1000))
-                return _text(status, str(data["_text"]))
+                return _text(status, str(data["_text"]), headers=headers)
             diag_log("chat-error", status=status, latency_ms=int((time.time() - started) * 1000), fp=_code_of(data))
             if stream:
                 body = ("data: " + _compact(data) + "\n\n").encode("utf-8")
-                return web.Response(status=200, body=body, headers={"Content-Type": "text/event-stream"})
-            return _json_error(data, status)
+                resp_headers = {"Content-Type": "text/event-stream"}
+                if headers:
+                    resp_headers.update(headers)
+                return web.Response(status=200, body=body, headers=resp_headers)
+            return _json_error(data, status, headers=headers)
 
         diag_log("chat-ok", status=200, latency_ms=int((time.time() - started) * 1000))
         if stream and result.chunks is not None:
@@ -251,17 +306,21 @@ class Gateway:
             result = await self.execute(model, payload, stream=stream)
         except GatewayError as exc:
             data = exc.payload
+            headers = _retry_headers(exc.retry_after_s)
             if "_text" in data:
-                return _text(exc.status, str(data["_text"]))
+                return _text(exc.status, str(data["_text"]), headers=headers)
             err = anthropic_error(data)
             diag_log("messages-error", status=exc.status, latency_ms=int((time.time() - started) * 1000), fp=_code_of(data))
             if stream:
-                resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
+                resp_headers = {"Content-Type": "text/event-stream", "Cache-Control": "no-cache"}
+                if headers:
+                    resp_headers.update(headers)
+                resp = web.StreamResponse(status=200, headers=resp_headers)
                 await resp.prepare(request)
                 await _sse(resp, "error", err)
                 await resp.write_eof()
                 return resp
-            return web.Response(status=exc.status, text=_compact(err), content_type="application/json")
+            return web.Response(status=exc.status, text=_compact(err), content_type="application/json", headers=headers)
         diag_log("messages-ok", status=200, latency_ms=int((time.time() - started) * 1000))
         if stream:
             resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})

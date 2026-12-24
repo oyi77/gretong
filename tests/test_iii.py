@@ -606,8 +606,10 @@ class RelayTests(unittest.TestCase):
             self.assertEqual(err["message"], "free usage limit reached or the upstream refused the request")
 
             status, _ctype, body = _http_json(base + "/v1/chat/completions", {"model": BIG, "messages": []})
-            # The direct route was cooled down by the previous failure.
-            self.assertEqual(status, 503)
+            # The direct route was cooled down by the previous failure, so
+            # the relay answers 429 (quota backpressure) without spawning CLI.
+            self.assertEqual(status, 429)
+            self.assertEqual(json.loads(body)["error"]["code"], "rate_limit_exceeded")
 
             status, _ctype, body = _http_json(base + "/v2/embeddings", {"model": BIG})
             self.assertEqual(status, 404)

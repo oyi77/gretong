@@ -27,12 +27,14 @@ import hmac
 import json
 import logging
 import logging.handlers
+import math
 import os
 import queue
 import sqlite3
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -41,7 +43,7 @@ from urllib.parse import urlsplit
 
 from . import __version__
 from .config import Config
-from .iii import IiiCatalog, IiiConfig, IiiEngine, IiiError, IiiRuntime
+from .iii import IiiCatalog, IiiConfig, IiiEngine, IiiError, IiiRuntime, classify_iii_error
 from .paths import ensure_home, logs_dir
 from .prompts import apply_to_messages
 
@@ -134,20 +136,7 @@ def resolve_relay_model(
 
 def error_payload(exc: Exception | str) -> tuple[int, dict[str, Any]]:
     detail = str(exc)
-    low = detail.lower()
-    limit_words = ("usage limit", "rate limit", "too many requests", "quota", "free usage")
-    if any(word in low for word in limit_words):
-        status, code, kind = 429, "rate_limit_exceeded", "rate_limit_error"
-        message = "free usage limit reached or the upstream refused the request"
-    elif "disabled" in low:
-        status, code, kind = 503, "iii_disabled", "service_unavailable"
-        message = "the III engine is disabled"
-    elif "not in the iii catalog" in low or "no exit route" in low or "cooling down" in low:
-        status, code, kind = 503, "iii_unavailable", "service_unavailable"
-        message = "the III upstream is temporarily unavailable"
-    else:
-        status, code, kind = 503, "iii_unavailable", "upstream_error"
-        message = "the III upstream refused the request"
+    status, code, kind, message, _retry_after = classify_iii_error(exc)
     return status, {
         "error": {
             "message": message,
@@ -156,6 +145,25 @@ def error_payload(exc: Exception | str) -> tuple[int, dict[str, Any]]:
             "detail": detail[:500],
         }
     }
+
+
+def relay_retry_headers(exc: Exception | str) -> dict[str, str] | None:
+    _status, _code, _kind, _message, retry_after = classify_iii_error(exc)
+    if retry_after is None:
+        return None
+    return {"Retry-After": str(max(1, int(math.ceil(float(retry_after)))))}
+
+
+def fallback_endpoint(base_url: str) -> str:
+    """Accept ``http://host:port``, ``.../v1`` or the full chat completions URL."""
+    base = str(base_url or "").strip().rstrip("/")
+    if not base:
+        return ""
+    if base.endswith("/chat/completions"):
+        return base
+    if base.endswith("/v1"):
+        return base + "/chat/completions"
+    return base + "/v1/chat/completions"
 
 
 class RelayServer(ThreadingHTTPServer):
@@ -444,6 +452,15 @@ class RelayHandler(BaseHTTPRequestHandler):
                 "direct_available": health.get("direct_available", True),
                 "max_parallel": health.get("max_parallel"),
                 "timeout_s": health.get("timeout_s"),
+                "max_queue": health.get("max_queue"),
+                "queue_timeout_s": health.get("queue_timeout_s"),
+                "queue": health.get("queue", {}),
+                "limit_cooldown_s": health.get("limit_cooldown_s"),
+                "fallback": {
+                    "enabled": bool((cfg.fallback_base_url or "").strip() and (cfg.fallback_model or "").strip()),
+                    "model": cfg.fallback_model,
+                    "url": cfg.fallback_base_url,
+                },
                 "auth": bool((cfg.relay_token or "").strip()),
                 "monitor": {
                     "interval_s": cfg.monitor_interval_s,
@@ -552,28 +569,123 @@ class RelayHandler(BaseHTTPRequestHandler):
                 self._chat_json(model_id, payload, cfg)
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
             return
+        except IiiError as exc:
+            if self._relay_fallback(exc, payload, cfg, stream):
+                return
+            self._complete_error(exc, model_id)
         except Exception as exc:  # pragma: no cover - defensive
             status, err = error_payload(exc)
-            self._json(status, err)
+            self._json(status, err, headers=relay_retry_headers(exc))
 
     def _complete_error(self, exc: Exception, model_id: str) -> None:
         status, payload = error_payload(exc)
-        log(f"  failed model={model_id} status={status} detail={str(exc)[:160]}")
-        self._json(status, payload)
+        detail = str(exc).replace("\n", " ")[:160]
+        log(f"  failed model={model_id} status={status} detail={detail}")
+        self._json(status, payload, headers=relay_retry_headers(exc))
+
+    def _relay_fallback(self, exc: IiiError, payload: dict[str, Any], cfg: IiiConfig, stream: bool) -> bool:
+        """Forward to a sibling gateway when III itself is exhausted/busy.
+
+        Stdlib-only (urllib) so the relay still runs without aiohttp.
+        """
+        base = (cfg.fallback_base_url or "").strip()
+        model = (cfg.fallback_model or "").strip()
+        if not base or not model:
+            return False
+        status_original, _ = error_payload(exc)
+        if status_original not in (429, 503):
+            return False
+        url = fallback_endpoint(base)
+        body = dict(payload)
+        body["model"] = model
+        body["stream"] = bool(stream)
+        data = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream" if stream else "application/json",
+            "User-Agent": f"gretong-relay/{__version__}",
+        }
+        token = (cfg.fallback_token or "").strip()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        request = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        timeout = float(cfg.fallback_timeout_s or 120.0)
+        started = time.time()
+        reason = str(exc).replace("\n", " ")[:120]
+        log(f"  fallback model={model} url={url} stream={stream} reason={reason}")
+        if stream:
+            try:
+                resp = urllib.request.urlopen(request, timeout=timeout)
+            except urllib.error.HTTPError as err:
+                log(f"  fallback failed model={model} status={err.code}")
+                try:
+                    err.read(300)
+                except Exception:
+                    pass
+                return False
+            except Exception as err:
+                log(f"  fallback failed model={model} error={str(err)[:120]}")
+                return False
+            try:
+                self.send_response(200)
+                ctype = resp.headers.get("Content-Type") or "text/event-stream; charset=utf-8"
+                self.send_header("Content-Type", ctype)
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                sent = 0
+                while True:
+                    chunk = resp.read(4096)
+                    if not chunk:
+                        break
+                    sent += len(chunk)
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                log(f"  fallback ok model={model} stream=True took={round(time.time() - started, 2)}s bytes={sent}")
+                return True
+            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                return True
+            except Exception as err:
+                log(f"  fallback stream failed model={model} error={str(err)[:120]}")
+                return True
+            finally:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as err:
+            log(f"  fallback failed model={model} status={err.code}")
+            try:
+                err.read(300)
+            except Exception:
+                pass
+            return False
+        except Exception as err:
+            log(f"  fallback failed model={model} error={str(err)[:120]}")
+            return False
+        try:
+            out = json.loads(raw.decode("utf-8", "replace"))
+            if not isinstance(out, dict) or ("error" in out and not out.get("choices")):
+                log(f"  fallback returned invalid body model={model}")
+                return False
+        except Exception:
+            log(f"  fallback returned invalid body model={model}")
+            return False
+        out.setdefault("model", model)
+        log(f"  fallback ok model={model} stream=False took={round(time.time() - started, 2)}s")
+        self._json(200, out)
+        return True
 
     def _chat_json(self, model_id: str, payload: dict[str, Any], cfg: IiiConfig) -> None:
         started = time.time()
-        try:
-            completion = self.server.submit(
-                self.server.runtime.engine.complete(model_id, payload, stream=False),
-                timeout=float(cfg.timeout_s) + 30.0,
-            )
-        except IiiError as exc:
-            self._complete_error(exc, model_id)
-            return
-        except Exception as exc:
-            self._complete_error(exc, model_id)
-            return
+        completion = self.server.submit(
+            self.server.runtime.engine.complete(model_id, payload, stream=False),
+            timeout=float(cfg.timeout_s) + 30.0,
+        )
         data = dict(completion.data or {})
         data["model"] = model_id
         if "id" not in data:
@@ -585,21 +697,13 @@ class RelayHandler(BaseHTTPRequestHandler):
 
     def _chat_stream(self, model_id: str, payload: dict[str, Any], cfg: IiiConfig) -> None:
         started = time.time()
-        try:
-            completion = self.server.submit(
-                self.server.runtime.engine.complete(model_id, payload, stream=True),
-                timeout=float(cfg.timeout_s) + 30.0,
-            )
-        except IiiError as exc:
-            self._complete_error(exc, model_id)
-            return
-        except Exception as exc:
-            self._complete_error(exc, model_id)
-            return
+        completion = self.server.submit(
+            self.server.runtime.engine.complete(model_id, payload, stream=True),
+            timeout=float(cfg.timeout_s) + 30.0,
+        )
         chunks = completion.chunks
         if chunks is None:
-            self._complete_error(IiiError("stream produced no chunks"), model_id)
-            return
+            raise IiiError("stream produced no chunks")
 
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")

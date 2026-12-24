@@ -92,7 +92,32 @@ FALLBACK_DIRECTIVES = "Reply to the last message. Be direct and useful."
 
 
 class IiiError(RuntimeError):
-    """Raised when no III attempt produced an answer."""
+    """Raised when no III attempt produced an answer.
+
+    ``retry_after_s`` carries the upstream cooldown (from ``retryAfterMs`` or
+    the configured limit cooldown) and ``limit`` marks quota/backpressure
+    failures so HTTP layers can answer with ``429`` + ``Retry-After``.
+    """
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        retry_after_s: float | None = None,
+        limit: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.retry_after_s = retry_after_s
+        self.limit = limit
+
+
+class IiiBusyError(IiiError):
+    """Raised when the bounded III work queue is full or waiting timed out."""
+
+    busy = True
+
+    def __init__(self, message: str = "III queue is full", *, retry_after_s: float = 1.0) -> None:
+        super().__init__(message, retry_after_s=retry_after_s, limit=True)
 
 
 @dataclass
@@ -124,12 +149,55 @@ def _auto_cli() -> str:
     return str(candidates[0]) if candidates else ""
 
 
+def normalize_exit(value: Any) -> str:
+    """Normalise one exit proxy URL (bare host:port defaults to http://)."""
+    text = str(value or "").strip().strip("\"'")
+    if not text:
+        return ""
+    if "://" not in text:
+        text = "http://" + text
+    if text.endswith("/"):
+        text = text.rstrip("/")
+    return text
+
+
 def _split_exits(value: Any) -> list[str]:
     if isinstance(value, str):
-        return [p.strip() for p in value.split(",") if p.strip()]
-    if isinstance(value, list):
-        return [str(p).strip() for p in value if str(p).strip()]
-    return list(DEFAULT_EXITS)
+        raw = [p.strip() for p in value.split(",") if p.strip()]
+    elif isinstance(value, list):
+        raw = [str(p).strip() for p in value if str(p).strip()]
+    else:
+        raw = list(DEFAULT_EXITS)
+    out: list[str] = []
+    for item in raw:
+        normalized = normalize_exit(item)
+        if normalized and normalized not in out:
+            out.append(normalized)
+    return out
+
+
+def effective_exits(cfg: "IiiConfig") -> list[str]:
+    """Configured exits merged with an optional line-per-proxy ``exit_file``."""
+    out: list[str] = []
+    for item in cfg.exits:
+        normalized = normalize_exit(item)
+        if normalized and normalized not in out:
+            out.append(normalized)
+    path = (cfg.exit_file or "").strip()
+    if path:
+        try:
+            text = Path(path).expanduser().read_text(encoding="utf-8-sig")
+        except OSError:
+            text = ""
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            for part in line.split(","):
+                normalized = normalize_exit(part)
+                if normalized and normalized not in out:
+                    out.append(normalized)
+    return out
 
 
 def _bool_env(name: str) -> bool | None:
@@ -151,6 +219,17 @@ class IiiConfig:
     direct_first: bool = True
     direct_cooldown_s: float = 60.0
     exit_cooldown_s: float = 120.0
+    # Bounded queue + quota cooldown defaults.
+    max_queue: int = 64
+    queue_timeout_s: float = 20.0
+    limit_cooldown_s: float = 300.0
+    exit_file: str = ""
+    persist_state: bool = True
+    # Optional relay-only fallback to an OpenAI-compatible gateway.
+    fallback_base_url: str = ""
+    fallback_model: str = ""
+    fallback_token: str = ""
+    fallback_timeout_s: float = 120.0
     models_url: str = DEFAULT_MODELS_URL
     models_ttl_s: float = 1800.0
     # The opencode /models feed is authoritative by default.  Set this to True
@@ -198,18 +277,22 @@ class IiiConfig:
         for key, caster in (
             ("timeout_s", int), ("max_parallel", int), ("direct_cooldown_s", float),
             ("exit_cooldown_s", float), ("models_ttl_s", float), ("cli_probe_timeout_s", float),
-            ("monitor_interval_s", float),
+            ("monitor_interval_s", float), ("max_queue", int), ("queue_timeout_s", float),
+            ("limit_cooldown_s", float), ("fallback_timeout_s", float),
         ):
             if raw.get(key) is not None:
                 try:
                     setattr(cfg, key, caster(raw[key]))
                 except (TypeError, ValueError):
                     pass
-        for key in ("direct_first", "verify_cli_models", "strict_models", "sync_nine_router"):
+        for key in ("direct_first", "verify_cli_models", "strict_models", "sync_nine_router", "persist_state"):
             if key in raw:
                 setattr(cfg, key, bool(raw[key]))
-        for key in ("models_url", "default_model", "relay_token", "nine_router_db"):
-            if raw.get(key):
+        for key in (
+            "models_url", "default_model", "relay_token", "nine_router_db",
+            "exit_file", "fallback_base_url", "fallback_model", "fallback_token",
+        ):
+            if key in raw and raw.get(key) is not None:
                 setattr(cfg, key, str(raw[key]))
         for key in ("nine_router_combo", "nine_router_prefix"):
             if raw.get(key):
@@ -244,6 +327,28 @@ class IiiConfig:
                 cfg.models_ttl_s = float(os.environ["III_MODELS_TTL"])
             except ValueError:
                 pass
+        for env_name, key, caster in (
+            ("III_MAX_QUEUE", "max_queue", int),
+            ("III_QUEUE_TIMEOUT", "queue_timeout_s", float),
+            ("III_LIMIT_COOLDOWN", "limit_cooldown_s", float),
+            ("III_FALLBACK_TIMEOUT", "fallback_timeout_s", float),
+        ):
+            if os.environ.get(env_name):
+                try:
+                    setattr(cfg, key, caster(os.environ[env_name]))
+                except ValueError:
+                    pass
+        for env_name, key in (
+            ("III_EXITS_FILE", "exit_file"),
+            ("III_FALLBACK_URL", "fallback_base_url"),
+            ("III_FALLBACK_MODEL", "fallback_model"),
+            ("III_FALLBACK_TOKEN", "fallback_token"),
+        ):
+            if os.environ.get(env_name):
+                setattr(cfg, key, os.environ[env_name])
+        parsed_persist = _bool_env("III_PERSIST_STATE")
+        if parsed_persist is not None:
+            cfg.persist_state = parsed_persist
         for key, env_name in (
             ("direct_first", "III_DIRECT_FIRST"),
             ("verify_cli_models", "III_VERIFY_CLI_MODELS"),
@@ -279,9 +384,13 @@ class IiiConfig:
         if not cfg.work:
             sibling = cli_dir / "work" if cli_dir else None
             cfg.work = str(sibling) if sibling and sibling.exists() else str(home_dir() / "iii-work")
-        cfg.exits = [e for e in cfg.exits]
+        cfg.exits = _split_exits(cfg.exits) if cfg.exits else []
         cfg.max_parallel = max(1, int(cfg.max_parallel or 1))
         cfg.timeout_s = max(5, int(cfg.timeout_s or 300))
+        cfg.max_queue = max(0, int(cfg.max_queue if cfg.max_queue is not None else 64))
+        cfg.queue_timeout_s = max(0.1, float(cfg.queue_timeout_s or 20.0))
+        cfg.limit_cooldown_s = max(1.0, float(cfg.limit_cooldown_s or 300.0))
+        cfg.fallback_timeout_s = max(5.0, float(cfg.fallback_timeout_s or 120.0))
         cfg.monitor_interval_s = max(15.0, float(cfg.monitor_interval_s or 300.0))
         cfg.nine_router_combo = (cfg.nine_router_combo or "iii").strip() or "iii"
         cfg.nine_router_prefix = (cfg.nine_router_prefix or "iii").strip().rstrip("/") or "iii"
@@ -309,6 +418,15 @@ class IiiConfig:
             "direct_first": self.direct_first,
             "direct_cooldown_s": self.direct_cooldown_s,
             "exit_cooldown_s": self.exit_cooldown_s,
+            "max_queue": self.max_queue,
+            "queue_timeout_s": self.queue_timeout_s,
+            "limit_cooldown_s": self.limit_cooldown_s,
+            "exit_file": self.exit_file,
+            "persist_state": self.persist_state,
+            "fallback_base_url": self.fallback_base_url,
+            "fallback_model": self.fallback_model,
+            "fallback_token": self.fallback_token,
+            "fallback_timeout_s": self.fallback_timeout_s,
             "models_url": self.models_url,
             "models_ttl_s": self.models_ttl_s,
             "verify_cli_models": self.verify_cli_models,
@@ -1342,8 +1460,7 @@ async def run_cli_attempt(
                     yield ("text", text)
             elif kind == "error":
                 err = event.get("error") or event
-                message = str(err.get("message") if isinstance(err, dict) else err)
-                saw_error = message or "upstream error"
+                saw_error = _format_cli_error_event(err)
                 yield ("error", saw_error)
             elif kind == "step_finish":
                 part = event.get("part") or {}
@@ -1396,25 +1513,117 @@ class IiiEngine:
         self.attempt_fn = attempt_fn or run_cli_attempt
         self._cooldowns: dict[str, float] = {}
         self._cooldown_reasons: dict[str, str] = {}
+        self._cooldown_limit: dict[str, bool] = {}
         self._exit_cursor = 0
         self._lock = threading.Lock()
-        self._sem: tuple[int, asyncio.Semaphore] | None = None
+        self._sem: tuple[int, asyncio.AbstractEventLoop, asyncio.Semaphore] | None = None
+        self._waiting = 0
+        self._state_loaded = False
         self._probe_cache: dict[str, tuple[float, bool]] = {}
         self.stats = {"requests": 0, "ok": 0, "failed": 0, "active": 0, "attempts": 0}
 
     def _semaphore(self, cfg: IiiConfig) -> asyncio.Semaphore:
         limit = max(1, int(cfg.max_parallel or 1))
-        if self._sem is None or self._sem[0] != limit:
-            self._sem = (limit, asyncio.Semaphore(limit))
-        return self._sem[1]
+        loop = asyncio.get_running_loop()
+        if self._sem is None or self._sem[0] != limit or self._sem[1] is not loop:
+            self._sem = (limit, loop, asyncio.Semaphore(limit))
+            self._waiting = 0
+        return self._sem[2]
+
+    async def _acquire_slot(self, cfg: IiiConfig) -> asyncio.Semaphore:
+        """Acquire a work slot with bounded waiting (queue backpressure)."""
+        sem = self._semaphore(cfg)
+        if not sem.locked():
+            await sem.acquire()
+            return sem
+        max_queue = max(0, int(cfg.max_queue if cfg.max_queue is not None else 64))
+        if self._waiting >= max_queue:
+            raise IiiBusyError(
+                f"III queue is full (max_queue={max_queue}, waiting={self._waiting})",
+                retry_after_s=max(1.0, min(5.0, float(cfg.queue_timeout_s or 20.0) / 4.0)),
+            )
+        self._waiting += 1
+        try:
+            timeout = max(0.1, float(cfg.queue_timeout_s or 20.0))
+            await asyncio.wait_for(sem.acquire(), timeout=timeout)
+        except asyncio.TimeoutError:
+            raise IiiBusyError(
+                f"III queue wait timed out after {cfg.queue_timeout_s}s",
+                retry_after_s=max(1.0, min(5.0, float(cfg.queue_timeout_s or 20.0) / 4.0)),
+            ) from None
+        finally:
+            self._waiting -= 1
+        return sem
+
+    # ----------------------------------------------------------- state
+    def _state_path(self) -> Path:
+        return store_dir() / "iii-cooldowns.json"
+
+    def _ensure_state(self, cfg: IiiConfig) -> None:
+        if self._state_loaded:
+            return
+        self._state_loaded = True
+        if not cfg.persist_state:
+            return
+        try:
+            data = json.loads(self._state_path().read_text(encoding="utf-8"))
+        except Exception:
+            return
+        items = data.get("cooldowns") if isinstance(data, dict) and isinstance(data.get("cooldowns"), dict) else data
+        if not isinstance(items, dict):
+            return
+        now = time.time()
+        for key, item in items.items():
+            if not isinstance(item, dict):
+                continue
+            try:
+                until = float(item.get("until") or 0)
+            except (TypeError, ValueError):
+                continue
+            if until > now and until > self._cooldowns.get(str(key), 0.0):
+                self._cooldowns[str(key)] = until
+                self._cooldown_reasons[str(key)] = str(item.get("reason") or "")[:200]
+                self._cooldown_limit[str(key)] = bool(item.get("limit"))
+
+    def _save_state(self, cfg: IiiConfig) -> None:
+        if not cfg.persist_state:
+            return
+        now = time.time()
+        for key in [k for k, until in self._cooldowns.items() if until <= now]:
+            self._cooldowns.pop(key, None)
+            self._cooldown_reasons.pop(key, None)
+            self._cooldown_limit.pop(key, None)
+        active = {
+            key: {
+                "until": round(until, 3),
+                "reason": self._cooldown_reasons.get(key, ""),
+                "limit": bool(self._cooldown_limit.get(key)),
+            }
+            for key, until in self._cooldowns.items()
+        }
+        path = self._state_path()
+        tmp = ""
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix=".iii-cd-", suffix=".json", dir=str(path.parent))
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump({"cooldowns": active}, fh, separators=(",", ":"), ensure_ascii=False)
+            os.replace(tmp, path)
+        except Exception:
+            if tmp:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
     # ------------------------------------------------------------ routing
     def route_plan(self, cfg: IiiConfig, skip: set[str] | None = None) -> list[str | None]:
+        self._ensure_state(cfg)
         now = time.time()
         skip = skip or set()
         proxies: list[str] = []
         with self._lock:
-            exits = list(cfg.exits)
+            exits = effective_exits(cfg)
             if exits:
                 start = self._exit_cursor % len(exits)
                 self._exit_cursor = (start + 1) % len(exits)
@@ -1479,15 +1688,48 @@ class IiiEngine:
         return alive
 
     def _mark_failure(self, cfg: IiiConfig, proxy: str | None, reason: str, retry_after: float | None = None) -> None:
+        self._ensure_state(cfg)
         key = _route_key(proxy)
         seconds = retry_after if retry_after is not None else (cfg.exit_cooldown_s if proxy else cfg.direct_cooldown_s)
         self._cooldowns[key] = time.time() + max(1.0, float(seconds))
-        self._cooldown_reasons[key] = reason[:200]
+        self._cooldown_reasons[key] = _strip_error_meta(reason)[:200]
+        self._cooldown_limit[key] = retry_after is not None or _is_limit_error_text(reason)
+        self._save_state(cfg)
 
-    def _mark_success(self, proxy: str | None) -> None:
+    def _mark_success(self, proxy: str | None, cfg: IiiConfig | None = None) -> None:
         key = _route_key(proxy)
+        had = key in self._cooldowns or key in self._cooldown_reasons or key in self._cooldown_limit
         self._cooldowns.pop(key, None)
         self._cooldown_reasons.pop(key, None)
+        self._cooldown_limit.pop(key, None)
+        if had and cfg is not None:
+            self._save_state(cfg)
+
+    def _cooling_error(self, cfg: IiiConfig) -> IiiError:
+        now = time.time()
+        active = {k: until - now for k, until in self._cooldowns.items() if until > now}
+        retry_after = min(active.values()) if active else None
+        limit = any(
+            self._cooldown_limit.get(key, False) or _is_limit_error_text(self._cooldown_reasons.get(key, ""))
+            for key, remaining in active.items()
+            if remaining > 0
+        )
+        if limit and retry_after is None:
+            retry_after = float(cfg.limit_cooldown_s)
+        return IiiError("every exit route is cooling down", retry_after_s=retry_after, limit=limit)
+
+    def _aggregate_error(self, cfg: IiiConfig, errors: list[str]) -> IiiError:
+        now = time.time()
+        active = [(key, until - now) for key, until in self._cooldowns.items() if until > now]
+        retry_after = min((remaining for _, remaining in active), default=None)
+        limit = any(
+            self._cooldown_limit.get(key, False) or _is_limit_error_text(self._cooldown_reasons.get(key, ""))
+            for key, _ in active
+        ) or any(
+            _is_limit_error_text(error) for error in errors
+        )
+        message = "; ".join(errors[-3:]) or "all III attempts failed"
+        return IiiError(message, retry_after_s=retry_after, limit=limit)
 
     def cooldowns(self) -> dict[str, dict[str, Any]]:
         now = time.time()
@@ -1545,13 +1787,12 @@ class IiiEngine:
         if not plan:
             prepared.cleanup()
             self.stats["failed"] += 1
-            raise IiiError("every exit route is cooling down")
-        sem = self._semaphore(cfg)
+            raise self._cooling_error(cfg)
         use_tools = bool(offered)
         if stream and not use_tools:
             try:
                 return await self._complete_stream(
-                    cfg, public_model, model_id, prompt, plan, sem,
+                    cfg, public_model, model_id, prompt, plan,
                     files=prepared.paths, cleanup=prepared.cleanup,
                 )
             except BaseException:
@@ -1559,7 +1800,7 @@ class IiiEngine:
                 raise
         try:
             completion = await self._complete_json(
-                cfg, public_model, model_id, prompt, plan, sem, files=prepared.paths
+                cfg, public_model, model_id, prompt, plan, files=prepared.paths
             )
             if use_tools and completion.data is not None:
                 finalize_tool_completion(completion.data, offered or [], mode, forced)
@@ -1575,17 +1816,21 @@ class IiiEngine:
 
     async def _complete_json(
         self, cfg: IiiConfig, public_model: str, model_id: str, prompt: str,
-        plan: list[str | None], sem: asyncio.Semaphore, files: list[str] | None = None,
+        plan: list[str | None], files: list[str] | None = None,
     ) -> IiiCompletion:
         errors: list[str] = []
-        await sem.acquire()
+        try:
+            sem = await self._acquire_slot(cfg)
+        except IiiError:
+            self.stats["failed"] += 1
+            raise
         self.stats["active"] += 1
         try:
             for proxy in plan:
                 self.stats["attempts"] += 1
                 result = await self._consume(cfg, prompt, model_id, proxy, files)
                 if result.text:
-                    self._mark_success(proxy)
+                    self._mark_success(proxy, cfg)
                     self.stats["ok"] += 1
                     data = {
                         "id": "chatcmpl-" + uuid.uuid4().hex[:24],
@@ -1596,116 +1841,138 @@ class IiiEngine:
                         "usage": {"prompt_tokens": result.tokens_in, "completion_tokens": result.tokens_out, "total_tokens": result.tokens_in + result.tokens_out},
                     }
                     return IiiCompletion(stream=False, data=data, model=public_model)
-                self._mark_failure(cfg, proxy, result.error, retry_after=_limit_wait(result.error))
-                errors.append(f"{proxy or 'direct'}: {result.error}")
+                self._mark_failure(
+                    cfg, proxy, result.error,
+                    retry_after=_limit_wait(result.error, cfg.limit_cooldown_s),
+                )
+                errors.append(f"{proxy or 'direct'}: {_strip_error_meta(result.error)}")
         finally:
             self.stats["active"] -= 1
             sem.release()
         self.stats["failed"] += 1
-        raise IiiError("; ".join(errors[-3:]) or "all III attempts failed")
+        raise self._aggregate_error(cfg, errors)
 
     async def _complete_stream(
         self, cfg: IiiConfig, public_model: str, model_id: str, prompt: str,
-        plan: list[str | None], sem: asyncio.Semaphore, files: list[str] | None = None,
+        plan: list[str | None], files: list[str] | None = None,
         cleanup: Callable[[], None] | None = None,
     ) -> IiiCompletion:
         errors: list[str] = []
-        await sem.acquire()
-        for proxy in plan:
-            self.stats["attempts"] += 1
-            gen = self.attempt_fn(cfg, prompt, model_id, proxy, files)
-            first_text: str | None = None
-            usage: dict[str, Any] = {}
-            error = ""
-            exhausted = False
-            try:
-                while True:
-                    try:
-                        kind, value = await gen.__anext__()
-                    except StopAsyncIteration:
-                        exhausted = True
-                        break
-                    if kind == "text" and value:
-                        first_text = str(value)
-                        break
-                    if kind == "error":
-                        error = str(value)
-                    elif kind == "usage" and isinstance(value, dict):
-                        usage = value
-            except Exception as exc:
-                error = error or f"{exc.__class__.__name__}: {exc}"
-                exhausted = True
-            if first_text is None:
+        try:
+            sem = await self._acquire_slot(cfg)
+        except IiiError:
+            self.stats["failed"] += 1
+            if cleanup is not None:
+                cleanup()
+            raise
+        handed_off = False
+        try:
+            for proxy in plan:
+                self.stats["attempts"] += 1
+                gen = self.attempt_fn(cfg, prompt, model_id, proxy, files)
+                first_text: str | None = None
+                usage: dict[str, Any] = {}
+                error = ""
+                exhausted = False
                 try:
-                    await gen.aclose()
-                except Exception:
-                    pass
-                self._mark_failure(cfg, proxy, error or "empty answer", retry_after=_limit_wait(error))
-                errors.append(f"{proxy or 'direct'}: {error or 'empty answer'}")
-                continue
-            # We have a first text part: commit to this attempt and stream the rest.
-            self._mark_success(proxy)
-            self.stats["ok"] += 1
-            self.stats["active"] += 1
-            completion_id = "chatcmpl-" + uuid.uuid4().hex[:24]
-            created = int(time.time())
-
-            def chunk(delta: dict[str, Any], finish: str | None = None) -> bytes:
-                obj = {
-                    "id": completion_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": public_model,
-                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
-                }
-                return f"data: {json.dumps(obj, separators=(',', ':'), ensure_ascii=False)}\n\n".encode("utf-8")
-
-            async def sse() -> AsyncIterator[bytes]:
-                finish_reason = "stop"
-                try:
-                    yield chunk({"role": "assistant", "content": ""})
-                    yield chunk({"content": first_text})
-                    stream_error = ""
-                    if not exhausted:
+                    while True:
                         try:
-                            async for kind, value in gen:
-                                if kind == "text" and value:
-                                    yield chunk({"content": str(value)})
-                                elif kind == "error":
-                                    stream_error = str(value)
-                                elif kind == "usage" and isinstance(value, dict):
-                                    finish_reason = _finish_reason(str(value.get("reason") or "stop"))
-                        except Exception as exc:
-                            stream_error = f"{exc.__class__.__name__}: {exc}"
-                    if stream_error:
-                        payload = {"error": {"type": "upstream_unavailable", "code": "III_STREAM_FAILED", "message": stream_error}}
-                        yield f"data: {json.dumps(payload, separators=(',', ':'))}\n\n".encode("utf-8")
-                    else:
-                        yield chunk({}, finish_reason)
-                        yield b"data: [DONE]\n\n"
-                finally:
+                            kind, value = await gen.__anext__()
+                        except StopAsyncIteration:
+                            exhausted = True
+                            break
+                        if kind == "text" and value:
+                            first_text = str(value)
+                            break
+                        if kind == "error":
+                            error = str(value)
+                        elif kind == "usage" and isinstance(value, dict):
+                            usage = value
+                except Exception as exc:
+                    error = error or f"{exc.__class__.__name__}: {exc}"
+                    exhausted = True
+                if first_text is None:
                     try:
                         await gen.aclose()
                     except Exception:
                         pass
-                    self.stats["active"] -= 1
-                    sem.release()
-                    if cleanup is not None:
-                        cleanup()
+                    self._mark_failure(
+                        cfg, proxy, error or "empty answer",
+                        retry_after=_limit_wait(error, cfg.limit_cooldown_s),
+                    )
+                    errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error or 'empty answer')}")
+                    continue
+                # We have a first text part: commit to this attempt and stream the rest.
+                self._mark_success(proxy, cfg)
+                self.stats["ok"] += 1
+                self.stats["active"] += 1
+                completion_id = "chatcmpl-" + uuid.uuid4().hex[:24]
+                created = int(time.time())
 
-            return IiiCompletion(stream=True, chunks=sse(), model=public_model)
+                def chunk(delta: dict[str, Any], finish: str | None = None) -> bytes:
+                    obj = {
+                        "id": completion_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": public_model,
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+                    }
+                    return f"data: {json.dumps(obj, separators=(',', ':'), ensure_ascii=False)}\n\n".encode("utf-8")
+
+                async def sse() -> AsyncIterator[bytes]:
+                    finish_reason = "stop"
+                    try:
+                        yield chunk({"role": "assistant", "content": ""})
+                        yield chunk({"content": first_text})
+                        stream_error = ""
+                        if not exhausted:
+                            try:
+                                async for kind, value in gen:
+                                    if kind == "text" and value:
+                                        yield chunk({"content": str(value)})
+                                    elif kind == "error":
+                                        stream_error = str(value)
+                                    elif kind == "usage" and isinstance(value, dict):
+                                        finish_reason = _finish_reason(str(value.get("reason") or "stop"))
+                            except Exception as exc:
+                                stream_error = f"{exc.__class__.__name__}: {exc}"
+                        if stream_error:
+                            payload = {"error": {"type": "upstream_unavailable", "code": "III_STREAM_FAILED", "message": stream_error}}
+                            yield f"data: {json.dumps(payload, separators=(',', ':'))}\n\n".encode("utf-8")
+                        else:
+                            yield chunk({}, finish_reason)
+                            yield b"data: [DONE]\n\n"
+                    finally:
+                        try:
+                            await gen.aclose()
+                        except Exception:
+                            pass
+                        self.stats["active"] -= 1
+                        sem.release()
+                        if cleanup is not None:
+                            cleanup()
+
+                handed_off = True
+                return IiiCompletion(stream=True, chunks=sse(), model=public_model)
+        except BaseException:
+            if not handed_off:
+                sem.release()
+                if cleanup is not None:
+                    cleanup()
+            raise
         sem.release()
         self.stats["failed"] += 1
         if cleanup is not None:
             cleanup()
-        raise IiiError("; ".join(errors[-3:]) or "all III attempts failed")
+        raise self._aggregate_error(cfg, errors)
 
     # --------------------------------------------------------------- health
     async def health(self) -> dict[str, Any]:
         cfg = self.config_loader()
+        self._ensure_state(cfg)
         exits: list[dict[str, Any]] = []
         now = time.time()
-        for url in cfg.exits:
+        for url in effective_exits(cfg):
             host, port = _host_port(url)
             up = await self._tcp_alive(url)
             exits.append({"url": url, "up": up, "host": host, "port": port})
@@ -1724,6 +1991,14 @@ class IiiEngine:
             "stats": dict(self.stats),
             "max_parallel": cfg.max_parallel,
             "timeout_s": cfg.timeout_s,
+            "max_queue": cfg.max_queue,
+            "queue_timeout_s": cfg.queue_timeout_s,
+            "queue": {
+                "waiting": self._waiting,
+                "max_queue": cfg.max_queue,
+                "timeout_s": cfg.queue_timeout_s,
+            },
+            "limit_cooldown_s": cfg.limit_cooldown_s,
         }
 
     async def test(self, model: str | None = None, proxy: str | None = None) -> dict[str, Any]:
@@ -1751,9 +2026,12 @@ class IiiEngine:
                 self.stats["attempts"] += 1
                 result = await self._consume(cfg, prompt, model_id, candidate)
                 if result.text:
-                    self._mark_success(candidate)
+                    self._mark_success(candidate, cfg)
                     break
-                self._mark_failure(cfg, candidate, result.error, retry_after=_limit_wait(result.error))
+                self._mark_failure(
+                    cfg, candidate, result.error,
+                    retry_after=_limit_wait(result.error, cfg.limit_cooldown_s),
+                )
         return {
             "ok": bool(result.text),
             "text": result.text,
@@ -1776,11 +2054,158 @@ def _finish_reason(reason: str) -> str:
     return {"stop": "stop", "length": "length", "tool-calls": "tool_calls", "tool_calls": "tool_calls", "error": "stop"}.get(reason, "stop")
 
 
-def _limit_wait(error: str) -> float | None:
-    low = (error or "").lower()
-    if any(word in low for word in ("usage limit", "rate limit", "too many requests", "quota", "free usage")):
-        return 300.0
+ERROR_META_RE = re.compile(r"\s*\[iii:([^\]]*)\]\s*$")
+LIMIT_WORDS = ("usage limit", "rate limit", "too many requests", "quota", "free usage")
+
+
+def _strip_error_meta(text: str) -> str:
+    return ERROR_META_RE.sub("", str(text or "")).strip()
+
+
+def _parse_error_meta(text: str) -> dict[str, str]:
+    match = ERROR_META_RE.search(str(text or ""))
+    if not match:
+        return {}
+    out: dict[str, str] = {}
+    for pair in match.group(1).split(";"):
+        if "=" in pair:
+            key, value = pair.split("=", 1)
+            out[key.strip()] = value.strip()
+    return out
+
+
+def _encode_error_meta(
+    message: str,
+    *,
+    status: Any = None,
+    retry_after_ms: Any = None,
+    kind: str = "",
+) -> str:
+    """Attach machine-readable HTTP/quota metadata to a CLI error message."""
+    clean = " ".join(str(message or "upstream error").split())[:400]
+    parts: list[str] = []
+    if status is not None:
+        try:
+            parts.append(f"status={int(float(status))}")
+        except (TypeError, ValueError):
+            pass
+    if retry_after_ms is not None:
+        try:
+            ms = int(float(retry_after_ms))
+            if ms > 0:
+                parts.append(f"retry_after_ms={ms}")
+        except (TypeError, ValueError):
+            pass
+    if kind:
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(kind)).strip("-")
+        if safe:
+            parts.append(f"kind={safe[:60]}")
+    if not parts:
+        return clean
+    return f"{clean} [iii:{';'.join(parts)}]"
+
+
+def _format_cli_error_event(err: Any) -> str:
+    """Turn the CLI ``{"type":"error","error":{...}}`` payload into a string."""
+    if not isinstance(err, dict):
+        return _encode_error_meta(str(err or "upstream error"))
+    message = str(err.get("message") or "upstream error")
+    response = err.get("response") if isinstance(err.get("response"), dict) else {}
+    status = err.get("status")
+    if status is None:
+        status = response.get("status")
+    retry_ms = err.get("retryAfterMs")
+    if retry_ms is None:
+        retry_ms = err.get("retry_after_ms")
+    if retry_ms is None:
+        body = response.get("body")
+        if isinstance(body, str) and body:
+            found = re.search(r'"retryAfterMs"\s*:\s*(\d+(?:\.\d+)?)', body)
+            if found:
+                retry_ms = found.group(1)
+            if status is None:
+                status = 429 if "FreeUsageLimitError" in body or "rate limit" in body.lower() else None
+    kind = str(err.get("type") or err.get("code") or "")
+    return _encode_error_meta(message, status=status, retry_after_ms=retry_ms, kind=kind)
+
+
+def _retry_after_from_text(text: str) -> float | None:
+    meta = _parse_error_meta(text)
+    for key, factor in (("retry_after_ms", 1.0 / 1000.0), ("retry_after_s", 1.0)):
+        raw = meta.get(key)
+        if raw:
+            try:
+                value = float(raw) * factor
+                if value > 0:
+                    return max(1.0, value)
+            except ValueError:
+                pass
+    raw_text = str(text or "")
+    found = re.search(r'"retryAfterMs"\s*:\s*(\d+(?:\.\d+)?)', raw_text)
+    if found:
+        return max(1.0, float(found.group(1)) / 1000.0)
+    found = re.search(r"(?i)\bretry[-_ ]?after\s*[:=]\s*(\d+(?:\.\d+)?)", raw_text)
+    if found:
+        return max(1.0, float(found.group(1)))
     return None
+
+
+def _is_limit_error_text(text: str) -> bool:
+    low = str(text or "").lower()
+    meta = _parse_error_meta(text)
+    if meta.get("status") == "429":
+        return True
+    if meta.get("kind", "").lower().endswith(("free-limit", "rate-limit", "quota")):
+        return True
+    return any(word in low for word in LIMIT_WORDS)
+
+
+def _limit_wait(error: str, default: float = 300.0) -> float | None:
+    """Cooldown seconds for a failed attempt, honouring upstream Retry-After."""
+    retry_after = _retry_after_from_text(error)
+    if retry_after is not None:
+        return retry_after
+    if _is_limit_error_text(error):
+        return float(default)
+    return None
+
+
+def classify_iii_error(exc: Exception | str) -> tuple[int, str, str, str, float | None]:
+    """Map an III failure to ``(http_status, code, type, message, retry_after_s)``."""
+    detail = str(exc)
+    low = detail.lower()
+    retry_after = getattr(exc, "retry_after_s", None)
+    if retry_after is None:
+        retry_after = _retry_after_from_text(detail)
+    if getattr(exc, "busy", False) or "queue is full" in low or "queue wait timed out" in low:
+        if retry_after is None:
+            retry_after = 1.0
+        return (
+            429,
+            "rate_limit_exceeded",
+            "rate_limit_error",
+            "the III queue is full; retry shortly",
+            float(retry_after),
+        )
+    if getattr(exc, "limit", False) or _is_limit_error_text(detail):
+        return (
+            429,
+            "rate_limit_exceeded",
+            "rate_limit_error",
+            "free usage limit reached or the upstream refused the request",
+            float(retry_after) if retry_after is not None else 300.0,
+        )
+    if "disabled" in low:
+        return 503, "iii_disabled", "service_unavailable", "the III engine is disabled", retry_after
+    if "not in the iii catalog" in low or "no exit route" in low or "cooling down" in low:
+        return (
+            503,
+            "iii_unavailable",
+            "service_unavailable",
+            "the III upstream is temporarily unavailable",
+            retry_after,
+        )
+    return 503, "iii_unavailable", "upstream_error", "the III upstream refused the request", retry_after
 
 
 # ----------------------------------------------------------------- runtime

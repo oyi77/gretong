@@ -176,12 +176,40 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
   `deepseek-v4.1-flash-free` (then `mimo-v2.6-flash-free`, `big-pickle`,
   `iceman-free`, otherwise the first live model); override it with
   `gretong iii set default_model <id>`.
-* **Routing.** Every request tries direct first, then the configured exits in
-  round-robin (`http://127.0.0.1:8123`, `http://127.0.0.1:8125` by default),
-  skipping routes that are cooling down or fail a quick TCP probe.  A failed
-  attempt fails over to the next route; rate-limit errors cool the route down
-  for 300 s, other failures use `direct_cooldown_s` / `exit_cooldown_s`.
-  `III_MAX_PARALLEL` bounds concurrent CLI runs.
+* **Routing and backpressure.** Every request tries direct first (unless
+  `direct_first` is off), then the configured exits in round-robin
+  (`http://127.0.0.1:8123`, `http://127.0.0.1:8125` by default), skipping
+  routes that are cooling down or fail a quick TCP probe.  A failed attempt
+  fails over to the next route.  Quota/limit failures (`429`,
+  `retryAfterMs`, `Retry-After`) cool the route down for the upstream
+  `retryAfterMs` (falling back to `limit_cooldown_s`, default 300 s); other
+  failures use `direct_cooldown_s` / `exit_cooldown_s`.  When every route is
+  cooling, requests fail fast with `429` + `Retry-After` (or the remaining
+  shortest cooldown) instead of spawning CLI processes.  Cooldowns are
+  persisted to `store/iii-cooldowns.json` (disable with
+  `persist_state=false` / `III_PERSIST_STATE=0`) so a gateway or relay
+  restart does not immediately retry an exhausted route.
+* **Bounded queue.** `max_parallel` (`III_MAX_PARALLEL`) bounds concurrent CLI
+  runs; `max_queue` (`III_MAX_QUEUE`, default 64) bounds waiters and
+  `queue_timeout_s` (`III_QUEUE_TIMEOUT`, default 20 s) bounds how long a
+  request may wait for a slot.  Overflow or timeout answers `429` with
+  `Retry-After` instead of growing memory unboundedly.
+* **Exit lists.** `exits` accepts comma-separated or list values (bare
+  `host:port` defaults to `http://`).  `exit_file` (`III_EXITS_FILE`) adds one
+  or more HTTP proxy URLs per line (`#` comments allowed) and is re-read on
+  every route plan, so proxies can be rotated or appended without restarting.
+  The opencode CLI does not support SOCKS proxies
+  (`UnsupportedProxyProtocol`), so exits must be HTTP proxies (for example
+  Psiphon HTTP endpoints or a local SOCKS→HTTP bridge).
+* **Gateway fallback.** `iii_fallback_models` in `store/config.json`
+  (`GRETONG_III_FALLBACK`, comma-separated) lists Workers AI `@grt/...` models
+  that `Gateway.execute` tries automatically when every III attempt fails
+  (quota exhausted, queue full, routes cooling).  For example
+  `"iii_fallback_models": ["@grt/qwen3.8-27b", "@grt/gemma-4-26b-a4b-it"]`.
+  The field is omitted from `config.json` when empty.  Fallback applies to
+  both JSON and streaming requests and to `/v1/messages`; when it is not
+  configured the gateway returns `429`/`503` with `Retry-After` and the
+  structured quota reason instead of the old opaque 503.
 * **Gateway integration.** `GET /v1/models` lists the live `@grt/iii/<id>`
   models, `POST /v1/chat/completions` (stream and JSON) and
   `POST /v1/messages` work, combos can mix Workers AI and III members, and
@@ -254,6 +282,27 @@ The launcher `C:\opencode\relay.py` clamps the historical service setting
 that clamp or set another cap in seconds.  Existing service environments still
 require a service restart to pick up launcher changes.
 
+**Reliability and automatic fallback.** The relay shares `store/iii.json` and
+the persisted cooldown state with the gateway.  Quota errors preserve the CLI's
+structured `status`, `retryAfterMs` and error `kind`; routes cool down for the
+upstream retry window and responses carry `Retry-After` (seconds) on `429`.
+When every III route is cooling or the queue is saturated, the relay can
+forward the request to a sibling gateway instead of failing:
+
+```bash
+gretong-py iii set fallback_base_url http://127.0.0.1:20218/v1
+gretong-py iii set fallback_model @grt/qwen3.8-27b
+# optional: gretong-py iii set fallback_token <bearer-token>
+```
+
+Environment overrides: `III_FALLBACK_URL`, `III_FALLBACK_MODEL`,
+`III_FALLBACK_TOKEN`, `III_FALLBACK_TIMEOUT` (default 120 s).  The fallback
+model must be a non-III `@grt/...` model (for example a Workers AI offer); the
+relay rewrites `model` and forwards both JSON and SSE streaming responses.  If
+the fallback is not configured or also fails, the relay answers with the
+original `429`/`503` payload and `Retry-After`.  `/health` reports `max_queue`,
+`queue`, `limit_cooldown_s` and `fallback` state.
+
 **9Router combo sync.** The relay can synchronise 9Router's combo to the live
 catalog:
 
@@ -278,19 +327,29 @@ Existing clients that still send stale model names (for example
 `minimax-m3.1-flash-free` or `deepseek-v4.1-flash-1214-free`) are mapped to the
 closest live model, or to the default model; set `III_STRICT_MODELS=1` to
 answer `404` instead.  That compatibility fallback keeps older clients and
-unsynced combos working while the stored combo is updated.  Upstream rate limits
-keep the legacy contract: HTTP 429
-`{"error":{"message":"free usage limit reached or the upstream refused the request","type":"rate_limit_error","code":"rate_limit_exceeded",...}}`.
-The opencode free-tier quota is rolling (the reset window is about an hour) and
-applies both to a signed-in CLI profile credential and, anonymously, to the
-egress IP.  If a profile holds an OAuth credential whose quota is exhausted,
-every route reports `free usage limit reached`; pointing `III_PROFILE` at a
-profile with an empty `.local/share/opencode` uses the anonymous per-IP quota
-instead.  With the Psiphon exits healthy and `direct_first` off, requests use
-those exit IPs without spending a direct attempt on an exhausted IP; the engine
-still cools a route down after a limit error and fails over to the other exit.
-When every route is cooling, failed requests keep the legacy 429/503 contracts
-until the upstream reset.
+unsynced combos working while the stored combo is updated.  Upstream limit responses are returned as HTTP 429
+`{"error":{"message":"free usage limit reached or the upstream refused the request","type":"rate_limit_error","code":"rate_limit_exceeded",...}}`
+with a `Retry-After` header (seconds) derived from the CLI's `retryAfterMs`
+when present.  The opencode free-tier quota is counted per egress IP (not per
+account or profile) and all `*-free` models share one bucket; the upstream
+error carries a dynamic `retryAfterMs` until the bucket resets.  The daily
+bucket resets at `00:00 UTC` (`07:00` WIB).  If a profile holds an OAuth
+credential whose quota is exhausted, every route reports
+`free usage limit reached`; pointing `III_PROFILE` at a profile with an empty
+`.local/share/opencode` uses the anonymous per-IP quota instead.  With the
+Psiphon exits healthy and `direct_first` off, requests use those exit IPs
+without spending a direct attempt on an exhausted IP; each failing route is
+cooled down for its own `retryAfterMs` and the engine fails over to the other
+route.  When every route is cooling, requests fail fast with `429` +
+`Retry-After` (or go to the configured gateway fallback model) instead of
+re-spawning CLI attempts.
+
+Real capacity for high traffic requires either many distinct egress IPs (HTTP
+proxies in `exits` / `exit_file`) or a fallback lane outside the III per-IP
+quota (Workers AI via `iii_fallback_models`, or the relay's
+`fallback_base_url`).  A single exhausted egress IP cannot be fixed by raising
+`max_parallel` or timeouts; new proxies must be reachable over HTTP because the
+CLI rejects SOCKS.
 
 `C:\opencode\relay.py` is now a thin launcher for this module: the service
 command (`python C:\opencode\relay.py --port 30200`) and the `III_CLI`,
@@ -410,6 +469,13 @@ outside the gretong home; `sync-nine-router` writes timestamped
 | `III_TIMEOUT` | per-attempt timeout in seconds (default `300`) |
 | `III_TIMEOUT_CAP` | launcher `C:\opencode\relay.py` clamps `III_TIMEOUT` to this value (default `300`; `0` disables) |
 | `III_MAX_PARALLEL` | concurrent CLI attempts (default `4`) |
+| `III_MAX_QUEUE` | bounded number of requests waiting for a CLI slot (default `64`; `0` rejects immediately when busy) |
+| `III_QUEUE_TIMEOUT` | max seconds a request may wait for a slot (default `20`) |
+| `III_LIMIT_COOLDOWN` | fallback cooldown seconds for quota errors without `retryAfterMs` (default `300`) |
+| `III_EXITS_FILE` | path to a file with one HTTP proxy URL per line, merged with `exits` and re-read per request |
+| `III_PERSIST_STATE` | set `0` to disable `store/iii-cooldowns.json` persistence |
+| `III_FALLBACK_URL`, `III_FALLBACK_MODEL`, `III_FALLBACK_TOKEN`, `III_FALLBACK_TIMEOUT` | relay fallback gateway settings when III routes are cooling/exhausted |
+| `GRETONG_III_FALLBACK` | comma-separated Workers AI `@grt/...` models the gateway tries when III fails |
 | `III_MODELS_URL` | model feed for the dynamic catalog |
 | `III_MODELS_TTL` | catalog freshness in seconds (default `1800`) |
 | `III_DIRECT_FIRST` | set `0` to try exits before direct |
@@ -423,13 +489,19 @@ outside the gretong home; `sync-nine-router` writes timestamped
 | `NINEROUTER_DB`, `NINEROUTER_COMBO`, `NINEROUTER_PREFIX` | 9Router sync target overrides (combo default `iii`) |
 
 Settings in `store/iii.json` (written by `gretong iii set KEY VALUE`):
-`enabled`, `cli`, `profile`, `work`, `exits`, `timeout_s`, `max_parallel`,
-`direct_first`, `direct_cooldown_s`, `exit_cooldown_s`, `models_url`,
-`models_ttl_s`, `verify_cli_models`, `cli_probe_timeout_s`, `default_model`,
-`pinned_models`, `exclude_models`, `strict_models`, `relay_token`,
-`monitor_interval_s`, `sync_nine_router`, `nine_router_db`,
+`enabled`, `cli`, `profile`, `work`, `exits`, `exit_file`, `timeout_s`,
+`max_parallel`, `max_queue`, `queue_timeout_s`, `limit_cooldown_s`,
+`persist_state`, `fallback_base_url`, `fallback_model`, `fallback_token`,
+`fallback_timeout_s`, `direct_first`, `direct_cooldown_s`, `exit_cooldown_s`,
+`models_url`, `models_ttl_s`, `verify_cli_models`, `cli_probe_timeout_s`,
+`default_model`, `pinned_models`, `exclude_models`, `strict_models`,
+`relay_token`, `monitor_interval_s`, `sync_nine_router`, `nine_router_db`,
 `nine_router_combo`, `nine_router_prefix`.  Environment variables win over the
 file.
+
+`store/config.json` optionally carries `iii_fallback_models` (a list of
+non-III `@grt/...` model names) for gateway fallback; it is omitted when empty
+so the default file shape is unchanged.
 
 ## Vault format
 

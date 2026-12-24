@@ -47,6 +47,7 @@ class Config:
     ponytail: str = "off"
     models: list[str] = field(default_factory=list)
     combos: list[Combo] = field(default_factory=list)
+    iii_fallback_models: list[str] = field(default_factory=list)
 
     @classmethod
     def path(cls) -> Path:
@@ -69,6 +70,13 @@ class Config:
         for item in raw.get("combos", []) or []:
             if isinstance(item, dict) and item.get("name"):
                 combos.append(Combo.from_dict(item))
+        fallback = [
+            str(m).strip() for m in (raw.get("iii_fallback_models", []) or [])
+            if str(m).strip()
+        ]
+        env_fallback = os.environ.get("GRETONG_III_FALLBACK")
+        if env_fallback is not None:
+            fallback = [part.strip() for part in env_fallback.split(",") if part.strip()]
         cfg = cls(
             port=int(raw.get("port", 20218) or 20218),
             farming_enabled=bool(raw.get("farming_enabled", True)),
@@ -77,11 +85,12 @@ class Config:
             ponytail=str(raw.get("ponytail", "off") or "off"),
             models=[str(m) for m in raw.get("models", []) or []],
             combos=combos,
+            iii_fallback_models=fallback,
         )
         return cfg
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "port": self.port,
             "farming_enabled": self.farming_enabled,
             "caveman": self.caveman,
@@ -90,6 +99,10 @@ class Config:
             "models": list(self.models),
             "combos": [c.to_dict() for c in self.combos],
         }
+        # Keep the on-disk shape unchanged for installs that do not use it.
+        if self.iii_fallback_models:
+            out["iii_fallback_models"] = list(self.iii_fallback_models)
+        return out
 
     def save(self) -> None:
         ensure_home()

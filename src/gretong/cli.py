@@ -447,13 +447,18 @@ def cmd_iii(args: list[str]) -> int:
         string_keys = {
             "cli", "profile", "work", "default_model", "models_url",
             "relay_token", "nine_router_db", "nine_router_combo", "nine_router_prefix",
+            "exit_file", "fallback_base_url", "fallback_model", "fallback_token",
         }
-        int_keys = {"timeout_s", "max_parallel"}
+        int_keys = {"timeout_s", "max_parallel", "max_queue"}
         float_keys = {
             "direct_cooldown_s", "exit_cooldown_s", "models_ttl_s",
-            "cli_probe_timeout_s", "monitor_interval_s",
+            "cli_probe_timeout_s", "monitor_interval_s", "queue_timeout_s",
+            "limit_cooldown_s", "fallback_timeout_s",
         }
-        bool_keys = {"direct_first", "verify_cli_models", "strict_models", "sync_nine_router"}
+        bool_keys = {
+            "direct_first", "verify_cli_models", "strict_models",
+            "sync_nine_router", "persist_state",
+        }
         list_keys = {"exits", "pinned_models", "exclude_models"}
         try:
             if key in string_keys:

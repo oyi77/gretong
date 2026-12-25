@@ -187,6 +187,20 @@ def fallback_endpoint(base_url: str) -> str:
     return base + "/v1/chat/completions"
 
 
+def relay_fallback_models(cfg: IiiConfig) -> list[str]:
+    """Ordered fallback-gateway models (list plus legacy comma string)."""
+    out: list[str] = []
+    for item in list(getattr(cfg, "fallback_models", None) or []):
+        name = str(item or "").strip()
+        if name and name not in out:
+            out.append(name)
+    for part in str(cfg.fallback_model or "").replace("\n", ",").split(","):
+        name = part.strip()
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
 class RelayServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -481,12 +495,13 @@ class RelayHandler(BaseHTTPRequestHandler):
                 "queue_timeout_s": health.get("queue_timeout_s"),
                 "queue": health.get("queue", {}),
                 "limit_cooldown_s": health.get("limit_cooldown_s"),
-                "fallback": {
-                    "enabled": bool((cfg.fallback_base_url or "").strip() and (cfg.fallback_model or "").strip()),
+                "fallback": (lambda models: {
+                    "enabled": bool((cfg.fallback_base_url or "").strip() and models),
                     "first": bool(cfg.fallback_first),
-                    "model": cfg.fallback_model,
+                    "model": cfg.fallback_model or (models[0] if models else ""),
+                    "models": models,
                     "url": cfg.fallback_base_url,
-                },
+                })(relay_fallback_models(cfg)),
                 "auth": bool((cfg.relay_token or "").strip()),
                 "monitor": {
                     "interval_s": cfg.monitor_interval_s,
@@ -571,7 +586,8 @@ class RelayHandler(BaseHTTPRequestHandler):
         srv = self.server
         cfg = srv.runtime.catalog.config_loader()
         requested = body.get("model")
-        fallback_ready = bool((cfg.fallback_base_url or "").strip() and (cfg.fallback_model or "").strip())
+        fallback_models = relay_fallback_models(cfg)
+        fallback_ready = bool((cfg.fallback_base_url or "").strip() and fallback_models)
         prefer_fallback = bool(cfg.fallback_first and fallback_ready)
         if not srv.runtime.catalog.models() and not prefer_fallback:
             self._json(503, {"error": {"message": "no III models are available", "type": "service_unavailable", "code": "iii_no_models"}})
@@ -592,7 +608,7 @@ class RelayHandler(BaseHTTPRequestHandler):
 
         payload = prepare_payload(body)
         stream = bool(body.get("stream"))
-        log_model = model_id or cfg.fallback_model
+        log_model = model_id or (fallback_models[0] if fallback_models else cfg.fallback_model)
         log(f"chat model={requested!r} -> {log_model} ({mapping}) stream={stream}")
 
         # Workers-first mode: serve from the sibling gateway (Workers AI pool)
@@ -647,16 +663,28 @@ class RelayHandler(BaseHTTPRequestHandler):
 
         Called either first (``fallback_first``, ``exc`` is ``None``) or after
         III quota/availability errors.  Stdlib-only (urllib) so the relay still
-        runs without aiohttp.
+        runs without aiohttp.  Each configured fallback model is tried in order;
+        a model only counts as served once a usable JSON body or the first
+        non-error SSE event has been seen, so an HTTP 200 SSE error from the
+        gateway still falls through to the next model and then the direct lane.
         """
         base = (cfg.fallback_base_url or "").strip()
-        model = (cfg.fallback_model or "").strip()
-        if not base or not model:
+        models = relay_fallback_models(cfg)
+        if not base or not models:
             return False
         if exc is not None:
             status_original, _ = error_payload(exc)
             if status_original not in (429, 503):
                 return False
+        for model in models:
+            if self._relay_fallback_model(exc, payload, cfg, stream, base, model):
+                return True
+        return False
+
+    def _relay_fallback_model(
+        self, exc: IiiError | None, payload: dict[str, Any], cfg: IiiConfig,
+        stream: bool, base: str, model: str,
+    ) -> bool:
         url = fallback_endpoint(base)
         body = dict(payload)
         body["model"] = model
@@ -689,7 +717,49 @@ class RelayHandler(BaseHTTPRequestHandler):
             except Exception as err:
                 log(f"  fallback failed model={model} error={str(err)[:120]}")
                 return False
+            committed = False
             try:
+                # Peek at the stream before committing the relay's own 200:
+                # the gateway reports stream failures as an SSE error event
+                # with HTTP 200, which must not shadow the next fallback/direct.
+                buffered = bytearray()
+                ok = False
+                while True:
+                    line = resp.readline()
+                    if not line:
+                        break
+                    buffered.extend(line)
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith(b":"):
+                        continue
+                    if not stripped.startswith(b"data:"):
+                        # event:/id:/retry: headers, or a non-SSE JSON body.
+                        continue
+                    data_line = stripped[5:].strip()
+                    if data_line == b"[DONE]":
+                        break
+                    try:
+                        event = json.loads(data_line.decode("utf-8", "replace"))
+                    except Exception:
+                        ok = True
+                        break
+                    if isinstance(event, dict) and event.get("error") and not event.get("choices"):
+                        log(f"  fallback failed model={model} stream error={str(event.get('error'))[:120]}")
+                        break
+                    ok = True
+                    break
+                if not ok:
+                    # A 200 with a plain JSON body (not SSE) is still usable.
+                    try:
+                        raw_text = bytes(buffered).decode("utf-8", "replace").strip()
+                        obj = json.loads(raw_text) if raw_text else None
+                    except Exception:
+                        obj = None
+                    if isinstance(obj, dict) and obj.get("choices") and not obj.get("error"):
+                        ok = True
+                    else:
+                        log(f"  fallback failed model={model} stream error=empty or error event")
+                        return False
                 self.send_response(200)
                 ctype = resp.headers.get("Content-Type") or "text/event-stream; charset=utf-8"
                 self.send_header("Content-Type", ctype)
@@ -697,7 +767,12 @@ class RelayHandler(BaseHTTPRequestHandler):
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.close_connection = True
+                committed = True
                 sent = 0
+                if buffered:
+                    self.wfile.write(bytes(buffered))
+                    self.wfile.flush()
+                    sent += len(buffered)
                 while True:
                     chunk = resp.read(4096)
                     if not chunk:
@@ -710,8 +785,11 @@ class RelayHandler(BaseHTTPRequestHandler):
             except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
                 return True
             except Exception as err:
-                log(f"  fallback stream failed model={model} error={str(err)[:120]}")
-                return True
+                if committed:
+                    log(f"  fallback stream failed model={model} error={str(err)[:120]}")
+                    return True
+                log(f"  fallback failed model={model} error={str(err)[:120]}")
+                return False
             finally:
                 try:
                     resp.close()

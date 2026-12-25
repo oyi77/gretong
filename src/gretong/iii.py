@@ -306,6 +306,10 @@ class IiiConfig:
     # Optional relay-only fallback to an OpenAI-compatible gateway.
     fallback_base_url: str = ""
     fallback_model: str = ""
+    # Ordered fallback-gateway models tried before giving up on the gateway.
+    # ``fallback_model`` stays the primary (and is still accepted as a
+    # comma-separated list for older configs).
+    fallback_models: list[str] = field(default_factory=list)
     fallback_token: str = ""
     fallback_timeout_s: float = 120.0
     # Relay-only: try the fallback gateway FIRST (Workers AI pool) and use the
@@ -388,7 +392,7 @@ class IiiConfig:
         for key in ("nine_router_combo", "nine_router_prefix"):
             if raw.get(key):
                 setattr(cfg, key, str(raw[key]))
-        for key in ("pinned_models", "exclude_models"):
+        for key in ("pinned_models", "exclude_models", "fallback_models"):
             if isinstance(raw.get(key), list):
                 setattr(cfg, key, [str(x).strip() for x in raw[key] if str(x).strip()])
 
@@ -446,6 +450,10 @@ class IiiConfig:
         ):
             if os.environ.get(env_name):
                 setattr(cfg, key, os.environ[env_name])
+        if os.environ.get("III_FALLBACK_MODELS"):
+            cfg.fallback_models = [
+                part.strip() for part in os.environ["III_FALLBACK_MODELS"].split(",") if part.strip()
+            ]
         parsed_persist = _bool_env("III_PERSIST_STATE")
         if parsed_persist is not None:
             cfg.persist_state = parsed_persist
@@ -542,6 +550,7 @@ class IiiConfig:
             "persist_state": self.persist_state,
             "fallback_base_url": self.fallback_base_url,
             "fallback_model": self.fallback_model,
+            "fallback_models": list(self.fallback_models),
             "fallback_token": self.fallback_token,
             "fallback_timeout_s": self.fallback_timeout_s,
             "fallback_first": self.fallback_first,

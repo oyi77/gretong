@@ -464,7 +464,7 @@ def cmd_iii(args: list[str]) -> int:
             "sync_nine_router", "persist_state", "fallback_first",
             "include_warp", "rotate_on_limit",
         }
-        list_keys = {"exits", "pinned_models", "exclude_models"}
+        list_keys = {"exits", "pinned_models", "exclude_models", "fallback_models"}
         try:
             if key in string_keys:
                 setattr(cfg, key, value)

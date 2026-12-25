@@ -1,5 +1,8 @@
 # gretong-guard.ps1 -- keep the local gateway (:20218) and token-protected
 # LAN relay (:30201, Workers-first) running.  Run at logon and every 5 min.
+#
+# Liveness is an HTTP /health check, not just "is the port open": a hung
+# process that still owns its listening socket gets restarted too.
 $ErrorActionPreference = 'SilentlyContinue'
 
 $Python = 'C:\Users\USER\AppData\Local\Programs\Python\Python312\python.exe'
@@ -19,23 +22,67 @@ function Write-GuardLog([string]$Message) {
     } catch {}
 }
 
-function Test-LocalPort([int]$Port) {
-    $client = New-Object System.Net.Sockets.TcpClient
+function Test-ServiceOk {
+    param([string]$Url, [int]$TimeoutMs = 12000)
+    $resp = $null
     try {
-        $pending = $client.BeginConnect('127.0.0.1', $Port, $null, $null)
-        if ($pending.AsyncWaitHandle.WaitOne(800, $false)) {
-            $client.EndConnect($pending)
-            return $true
-        }
+        $req = [System.Net.HttpWebRequest]::Create($Url)
+        $req.Method = 'GET'
+        $req.Timeout = $TimeoutMs
+        $req.ReadWriteTimeout = $TimeoutMs
+        $req.Proxy = $null
+        $req.KeepAlive = $false
+        $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+        $code = [int]$resp.StatusCode
+        $body = ''
+        try {
+            $reader = New-Object System.IO.StreamReader($resp.GetResponseStream())
+            $body = $reader.ReadToEnd()
+            $reader.Close()
+        } catch {}
+        if ($code -ne 200) { return $false }
+        try {
+            $obj = $body | ConvertFrom-Json
+            if ($obj.status -eq 'ok') { return $true }
+            if ($obj.ok -eq $true) { return $true }
+        } catch {}
+        return $false
     } catch {
+        return $false
     } finally {
-        $client.Close()
+        if ($resp) { try { $resp.Close() } catch {} }
     }
-    return $false
 }
 
-if (-not (Test-LocalPort 20218)) {
-    Write-GuardLog 'gateway :20218 down -> starting'
+function Stop-GuardProcess {
+    # Only stop the process that actually owns the port and looks like the
+    # gretong service we started; never touch an unrelated listener.
+    param([int]$Port, [string]$Pattern)
+    $owner = 0
+    try {
+        $conn = Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($conn) { $owner = [int]$conn.OwningProcess }
+    } catch {}
+    if ($owner -le 0 -or $owner -eq $PID) { return }
+    try {
+        $info = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $owner) -ErrorAction SilentlyContinue
+        if ($info -and $info.CommandLine -and ($info.CommandLine -match $Pattern)) {
+            Stop-Process -Id $owner -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 700
+        }
+    } catch {}
+}
+
+function Test-GuardHttp([string]$Url) {
+    if (Test-ServiceOk $Url) { return $true }
+    Start-Sleep -Milliseconds 1500
+    return (Test-ServiceOk $Url)
+}
+
+# ---- gateway (:20218) ----
+if (-not (Test-GuardHttp 'http://127.0.0.1:20218/health')) {
+    Write-GuardLog 'gateway :20218 unhealthy -> restarting'
+    Stop-GuardProcess -Port 20218 -Pattern 'gretong.*serve'
     try {
         Start-Process -FilePath $Python `
             -ArgumentList @('-m', 'gretong', 'serve', '--port', '20218') `
@@ -48,11 +95,13 @@ if (-not (Test-LocalPort 20218)) {
     }
 }
 
-if (-not (Test-LocalPort 30201)) {
+# ---- LAN relay (:30201, Workers-first) ----
+if (-not (Test-GuardHttp 'http://127.0.0.1:30201/health')) {
     if (Test-Path -LiteralPath $TokenFile) {
         $token = (Get-Content -LiteralPath $TokenFile -Raw).Trim()
         if ($token) {
-            Write-GuardLog 'LAN relay :30201 down -> starting'
+            Write-GuardLog 'LAN relay :30201 unhealthy -> restarting'
+            Stop-GuardProcess -Port 30201 -Pattern 'gretong.*relay'
             $env:III_RELAY_TOKEN = $token
             $env:III_FALLBACK_FIRST = '1'
             $env:III_RELAY_HOST = '0.0.0.0'

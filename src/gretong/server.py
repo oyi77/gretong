@@ -169,15 +169,31 @@ class Gateway:
             out.append(name)
         return out
 
+    def _workers_fallbacks(self, cfg: Config) -> list[str]:
+        """Validated III models tried in order when Workers AI fails."""
+        if not self.iii.enabled():
+            return []
+        raw_names = list(cfg.workers_fallback_models or [])
+        raw_names.extend(str(cfg.workers_fallback_model or "").replace("\n", ",").split(","))
+        out: list[str] = []
+        for raw in raw_names:
+            name = str(raw or "").strip()
+            if not name:
+                continue
+            if not is_iii_model(name):
+                name = "iii/" + name
+            model_id = self.iii.catalog.resolve_id(name)
+            if not model_id:
+                continue
+            canonical = canonical_iii(model_id)
+            if canonical not in out:
+                out.append(canonical)
+        return out
+
     def _workers_fallback(self, cfg: Config) -> str:
-        """Validated III model tried when a Workers AI request fails."""
-        raw = str(cfg.workers_fallback_model or "").strip()
-        if not raw or not self.iii.enabled():
-            return ""
-        if not is_iii_model(raw):
-            raw = "iii/" + raw
-        model_id = self.iii.catalog.resolve_id(raw)
-        return canonical_iii(model_id) if model_id else ""
+        """First validated III fallback (kept for backward compatibility)."""
+        names = self._workers_fallbacks(cfg)
+        return names[0] if names else ""
 
     async def execute(self, model: str, payload: dict[str, Any], stream: bool) -> Completion:
         cfg = self.config()
@@ -191,13 +207,14 @@ class Gateway:
                 if fallback not in candidates:
                     candidates.append(fallback)
         else:
-            # Reverse lane: Workers AI requests fall back to an III model when
+            # Reverse lane: Workers AI requests fall back to III model(s) when
             # the account pool is empty/cooling, so either lane can carry traffic.
-            workers_fallback = self._workers_fallback(cfg)
-            if workers_fallback and workers_fallback not in candidates:
-                candidates.append(workers_fallback)
+            for workers_fallback in self._workers_fallbacks(cfg):
+                if workers_fallback not in candidates:
+                    candidates.append(workers_fallback)
         last: Exception | None = None
         last_workers: UpstreamError | None = None
+        last_iii: IiiError | None = None
         for name in candidates:
             if is_iii_model(name):
                 if not self.iii.enabled():
@@ -212,6 +229,7 @@ class Gateway:
                     return result  # type: ignore[return-value]
                 except IiiError as exc:
                     last = exc
+                    last_iii = exc
                     continue
                 except Exception as exc:  # never let one lane take the gateway down
                     last = exc
@@ -223,6 +241,13 @@ class Gateway:
                 last = exc
                 last_workers = exc
                 continue
+        # Keep the III quota signal (429 + Retry-After) when the Workers lane
+        # ends in a generic 503, so clients back off instead of seeing only
+        # GRT_ALL_LANES_FAILED while the direct lane is cooling down.
+        if isinstance(last, UpstreamError) and last.failure.status != 429 and last_iii is not None:
+            iii_status, _code, _kind, _message, _retry_after = classify_iii_error(last_iii)
+            if iii_status == 429:
+                last = last_iii
         if isinstance(last, IiiError):
             status, code, kind, message, retry_after = classify_iii_error(last)
             # If the reverse Workers->III fallback failed without a limit but the
@@ -549,6 +574,10 @@ class Gateway:
 
     async def handle_health(self, request: web.Request) -> web.Response:
         info: dict[str, Any] = {"status": "ok", "version": __version__}
+        try:
+            info["pool"] = self.pool.stats()
+        except Exception as exc:
+            info["pool"] = {"error": str(exc)[:200]}
         if self.iii.enabled():
             try:
                 h = await self.iii.engine.health()

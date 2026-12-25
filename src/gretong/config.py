@@ -54,9 +54,12 @@ class Config:
     models: list[str] = field(default_factory=list)
     combos: list[Combo] = field(default_factory=list)
     iii_fallback_models: list[str] = field(default_factory=list)
-    # Reverse lane: an III model the gateway tries when a Workers AI request
-    # fails because the account pool is empty or cooling down.
+    # Reverse lane: III models the gateway tries when a Workers AI request
+    # fails because the account pool is empty or cooling down.  The legacy
+    # single ``workers_fallback_model`` string is still accepted (and may be a
+    # comma-separated list).
     workers_fallback_model: str = ""
+    workers_fallback_models: list[str] = field(default_factory=list)
 
     @classmethod
     def path(cls) -> Path:
@@ -90,6 +93,13 @@ class Config:
         env_workers_fallback = os.environ.get("GRETONG_WORKERS_FALLBACK")
         if env_workers_fallback is not None:
             workers_fallback = env_workers_fallback.strip()
+        workers_fallbacks = [
+            str(m).strip() for m in (raw.get("workers_fallback_models") or [])
+            if str(m).strip()
+        ] if isinstance(raw.get("workers_fallback_models"), list) else []
+        env_workers_fallbacks = os.environ.get("GRETONG_WORKERS_FALLBACKS")
+        if env_workers_fallbacks is not None:
+            workers_fallbacks = [part.strip() for part in env_workers_fallbacks.split(",") if part.strip()]
         cfg = cls(
             port=int(raw.get("port", 20218) or 20218),
             farming_enabled=bool(raw.get("farming_enabled", True)),
@@ -100,6 +110,7 @@ class Config:
             combos=combos,
             iii_fallback_models=fallback,
             workers_fallback_model=workers_fallback,
+            workers_fallback_models=workers_fallbacks,
         )
         return cfg
 
@@ -118,6 +129,8 @@ class Config:
             out["iii_fallback_models"] = list(self.iii_fallback_models)
         if self.workers_fallback_model:
             out["workers_fallback_model"] = self.workers_fallback_model
+        if self.workers_fallback_models:
+            out["workers_fallback_models"] = list(self.workers_fallback_models)
         return out
 
     def save(self) -> None:

@@ -55,6 +55,16 @@ Environment:
   III_CLI                    path to the III / opencode CLI (auto-detected)
   III_PROFILE, III_WORK      profile and working directory for the CLI
   III_EXITS                  comma-separated exit proxy URLs (default :8123,:8125)
+  III_EXIT_POLICY            exit pool policy: rotate | sticky | random
+  III_EXIT_WEIGHTS           JSON object or url=weight;url=weight map
+  III_ROTATE_HEADERS=0       stop rotating browser-like identity headers
+  III_CURL_IMPERSONATE       ""=off, auto, or path to curl-impersonate binary
+  III_CURL_IMPERSONATE_TARGET  TLS/HTTP2 profile (default firefox147)
+  III_CURL_IMPERSONATE_TARGETS comma-separated profiles to rotate
+  III_LIMIT_RETRY_WINDOW     seconds to keep retrying rate-limited exits (0=off)
+  III_LIMIT_RETRY_INTERVAL   seconds between smart retry rounds (default 15)
+  III_DOUBLE_LAYER_SCRIPT    helper that creates chained exits in exit_file
+  III_QUEUE_TIMEOUT          seconds a request may wait for a work slot (default 20)
   III_TIMEOUT                per-attempt timeout in seconds (default 300)
   III_MAX_PARALLEL           concurrent CLI attempts (default 4)
   III_DISABLED=1             disable the III engine
@@ -420,7 +430,7 @@ def _take_port(args: list[str]) -> tuple[int | None, list[str]]:
 def cmd_iii(args: list[str]) -> int:
     import asyncio
 
-    from .iii import IiiCatalog, IiiConfig, IiiEngine, canonical_iii
+    from .iii import IiiCatalog, IiiConfig, IiiEngine, _parse_exit_weights, canonical_iii
 
     ensure_home()
     action = args[0] if args else "status"
@@ -449,6 +459,8 @@ def cmd_iii(args: list[str]) -> int:
             "relay_token", "nine_router_db", "nine_router_combo", "nine_router_prefix",
             "exit_file", "fallback_base_url", "fallback_model", "fallback_token",
             "transport", "direct_user_agent", "rotate_script",
+            "exit_policy", "curl_impersonate", "curl_impersonate_target",
+            "double_layer_script",
         }
         int_keys = {
             "timeout_s", "max_parallel", "max_queue", "rotate_max_per_request",
@@ -458,16 +470,25 @@ def cmd_iii(args: list[str]) -> int:
             "cli_probe_timeout_s", "monitor_interval_s", "queue_timeout_s",
             "limit_cooldown_s", "fallback_timeout_s",
             "rotate_timeout_s", "rotate_min_interval_s",
+            "limit_retry_window_s", "limit_retry_interval_s",
         }
         bool_keys = {
             "direct_first", "verify_cli_models", "strict_models",
             "sync_nine_router", "persist_state", "fallback_first",
-            "include_warp", "rotate_on_limit",
+            "include_warp", "rotate_on_limit", "rotate_headers",
         }
-        list_keys = {"exits", "pinned_models", "exclude_models", "fallback_models"}
+        list_keys = {
+            "exits", "pinned_models", "exclude_models", "fallback_models",
+            "curl_impersonate_targets",
+        }
         try:
             if key in string_keys:
                 setattr(cfg, key, value)
+            elif key == "exit_weights":
+                parsed = _parse_exit_weights(value)
+                if not parsed and value.strip() not in ("", "{}"):
+                    return _err(f"invalid value for {key}: {value}")
+                cfg.exit_weights = parsed
             elif key in int_keys:
                 setattr(cfg, key, int(value))
             elif key in float_keys:
@@ -552,6 +573,14 @@ def cmd_iii(args: list[str]) -> int:
     print(f"models     {desc.get('count', 0)} live — source {desc.get('source')}, age {age if age is not None else '-'}s, stale {'yes' if desc.get('stale') else 'no'}")
     exits = ", ".join(f"{e.get('url')} {'up' if e.get('up') else 'down'}" for e in health.get("exits", [])) or "none"
     print(f"exits      {exits}")
+    pool = health.get("exit_pool") or {}
+    identity = health.get("identity") or {}
+    retry = health.get("limit_retry") or {}
+    print(
+        f"egress     policy={pool.get('policy', cfg.exit_policy)} "
+        f"curl_impersonate={identity.get('curl_impersonate') or 'off'} "
+        f"limit_retry={retry.get('window_s', cfg.limit_retry_window_s):g}s/{retry.get('interval_s', cfg.limit_retry_interval_s):g}s"
+    )
     print(f"limits     parallel {cfg.max_parallel}, timeout {cfg.timeout_s}s, direct_first {'on' if cfg.direct_first else 'off'}")
     sync_text = (
         f"sync_9router={'on' if cfg.sync_nine_router else 'off'} combo={cfg.nine_router_combo} "

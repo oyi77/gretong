@@ -586,6 +586,11 @@ class Gateway:
                     "cli": bool(h.get("cli_exists")),
                     "models": int((h.get("models") or {}).get("count") or 0),
                     "exits": [{"url": e.get("url"), "up": bool(e.get("up"))} for e in h.get("exits", [])],
+                    "exit_pool": h.get("exit_pool", {}),
+                    "identity": h.get("identity", {}),
+                    "limit_retry": h.get("limit_retry", {}),
+                    "double_layer_script": h.get("double_layer_script", ""),
+                    "rotation": h.get("rotation", {}),
                     "stats": h.get("stats", {}),
                     "cooldowns": h.get("cooldowns", {}),
                 }

@@ -213,19 +213,21 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
   `iceman-free`, otherwise the first live model); override it with
   `gretong iii set default_model <id>`.
 * **Routing and backpressure.** Every request tries direct first (unless
-  `direct_first` is off), then the configured exits in round-robin
-  (`http://127.0.0.1:8123`, `http://127.0.0.1:8125` by default), skipping
-  routes that are cooling down or fail a quick TCP probe.  A failed attempt
-  fails over to the next route.  Quota/limit failures (`429`,
-  `retryAfterMs`, `Retry-After`) cool the route down for the upstream
-  `retryAfterMs` (falling back to `limit_cooldown_s`, default 300 s); other
-  failures use `direct_cooldown_s` / `exit_cooldown_s`.  Upstream `Retry-After`
-  headers and body `retryAfterMs` values are both honoured.  When every route
-  is cooling, requests fail fast with `429` + `Retry-After` (or the remaining
-  shortest cooldown) without attempting any route.  Cooldowns are persisted to
-  `store/iii-cooldowns.json` (disable with
-  `persist_state=false` / `III_PERSIST_STATE=0`) so a gateway or relay
-  restart does not immediately retry an exhausted route.
+  `direct_first` is off), then the configured exits in the order selected by
+  `exit_policy` (`rotate` round-robin by default, `sticky` stays on the last
+  successful exit, `random` weighted sampling without immediate repeats; see
+  *Egress pool, identity and retries*), skipping routes that are cooling down
+  or fail a quick TCP probe.  A failed attempt fails over to the next route.
+  Quota/limit failures (`429`, `retryAfterMs`, `Retry-After`) cool the route
+  down for the upstream `retryAfterMs` (falling back to `limit_cooldown_s`,
+  default 300 s); other failures use `direct_cooldown_s` / `exit_cooldown_s`.
+  Upstream `Retry-After` headers and body `retryAfterMs` values are both
+  honoured.  When every route is cooling, requests fail fast with `429` +
+  `Retry-After` (or the remaining shortest cooldown) without attempting any
+  route, unless a bounded limit-retry window is configured.  Cooldowns are
+  persisted to `store/iii-cooldowns.json` (disable with
+  `persist_state=false` / `III_PERSIST_STATE=0`) so a gateway or relay restart
+  does not immediately retry an exhausted route.
 * **Bounded queue.** `max_parallel` (`III_MAX_PARALLEL`) bounds concurrent
   upstream attempts (HTTP requests or CLI runs); `max_queue` (`III_MAX_QUEUE`,
   default 64) bounds waiters and
@@ -288,6 +290,59 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
   if the old listener cannot be stopped it moves the slot to a new free port,
   rewrites `proxy-N.conf`, and the engine follows the new port as described
   above.  Rotations are serialized across processes sharing the home dir.
+* **Egress pool, identity and retries (Vision-style).** `transport: "direct"`
+  remains the default stateless HTTP bridge; this adds the egress-pool layer
+  around it without switching back to the CLI transport.
+  * **Exit policy.** `exit_policy` (`III_EXIT_POLICY`) is `rotate` (default),
+    `sticky` or `random`.  `rotate` keeps the legacy round-robin order.
+    `sticky` prefers the last successful exit while it stays healthy.
+    `random` uses `exit_weights` (`III_EXIT_WEIGHTS`, JSON object such as
+    `{"http://127.0.0.1:8123": 2, "http://127.0.0.1:8125": 1}`, or
+    `url=weight;url=weight`) for weighted sampling and avoids repeating the
+    previous exit when another healthy route exists.  Cooling and failed-probe
+    routes are always skipped first.  `gretong iii set exit_weights '...'`
+    accepts the same forms.
+  * **Failover statuses.** Pre-commit upstream errors `401, 403, 407, 408,
+    409, 425, 500, 502, 503, 504` fail over to the next exit just like `429`
+    and transport failures; streaming requests still fail over only before
+    the first upstream chunk.  `4xx` request-shape errors are returned without
+    burning exits.
+  * **Browser-like identity.** Upstream requests are built from a clean header
+    set: caller forwarding headers (`X-Forwarded-*`, `Forwarded`, `Via`,
+    `X-Real-IP`, `Proxy-Authorization`, hop-by-hop headers, ...) are never
+    forwarded.  With `rotate_headers` on (default; `III_ROTATE_HEADERS=0`
+    disables), attempts also rotate `Accept-Language` identities.
+  * **Optional TLS fingerprint.** `curl_impersonate` (`III_CURL_IMPERSONATE`)
+    defaults to off (pure-stdlib HTTP).  Set it to `auto` to use the bundled
+    `curl-impersonate.exe` when found, or to an explicit path.  Attempts then
+    run through `curl-impersonate --impersonate <profile>` with the same
+    proxy/no-proxy routing and sanitized headers.  `curl_impersonate_target`
+    selects the default profile (`firefox147`); `curl_impersonate_targets`
+    (`III_CURL_IMPERSONATE_TARGETS`, comma-separated) rotates profiles per
+    attempt, e.g. `firefox147,chrome136`.  If the binary cannot be found the
+    engine silently keeps using the stdlib transport.
+  * **Bounded limit retry.** `limit_retry_window_s` (`III_LIMIT_RETRY_WINDOW`,
+    default `0` = off) lets a request that hit only limit errors keep retrying
+    for at most that many seconds, waiting `limit_retry_interval_s`
+    (`III_LIMIT_RETRY_INTERVAL`, default `15`) between rounds and nudging
+    rotations/new exits where possible.  The wait ends early when a route
+    recovers; otherwise the normal aggregate `429` with dynamic `Retry-After`
+    is returned when the window ends.  Retry sleeps never pass the deadline,
+    though a rotation started inside the window can still run for up to
+    `rotate_timeout_s`; the engine does not wait when no cooldown can expire
+    and no fresh route can be produced.
+  * **Optional double-layer hook.** Bundled `wireproxy`/`usque` cannot dial
+    through an upstream proxy, so WARP-over-Psiphon chaining is **not**
+    available out of the box.  If `double_layer_script`
+    (`III_DOUBLE_LAYER_SCRIPT`) points to your own helper, the engine runs it
+    (throttled by `rotate_min_interval_s`) only when the pool is empty, then
+    re-reads `exit_file` and retries the new chained exits.  The helper must
+    create the chained listeners and write their proxy URLs to `exit_file`.
+  * WARP rotation remains best-effort and shared WARP IPs can still be
+    rate-limited; none of these options can bypass an upstream free bucket
+    that is exhausted on every egress.  `/health` exposes `exit_pool`,
+    `identity`, `limit_retry`, `double_layer_script` and `rotation` blocks,
+    and engine stats include `limit_retries`.
 * **Gateway fallback.** `iii_fallback_models` in `store/config.json`
   (`GRETONG_III_FALLBACK`, comma-separated) lists Workers AI `@grt/...` models
   that `Gateway.execute` tries automatically when every III attempt fails
@@ -641,6 +696,15 @@ outside the gretong home; `sync-nine-router` writes timestamped
 | `III_CLI` | path to the III / opencode CLI (only used when `transport=cli`; default `C:\opencode\opencode-cli.exe` or `opencode-cli` on PATH) |
 | `III_PROFILE`, `III_WORK` | profile and working directory for the legacy CLI transport |
 | `III_EXITS` | comma-separated exit proxy URLs (default `http://127.0.0.1:8123,http://127.0.0.1:8125`) |
+| `III_EXIT_POLICY` | exit pool policy: `rotate` (default), `sticky` or `random` |
+| `III_EXIT_WEIGHTS` | weights for `random` policy: JSON object or `url=weight;url=weight` |
+| `III_ROTATE_HEADERS` | set `0` to stop rotating browser-like identity headers |
+| `III_CURL_IMPERSONATE` | `auto`, explicit path, or empty/`off` (default) for stdlib HTTP; also reads `CURL_IMPERSONATE` when `auto` |
+| `III_CURL_IMPERSONATE_TARGET` | curl-impersonate TLS/HTTP2 profile (default `firefox147`) |
+| `III_CURL_IMPERSONATE_TARGETS` | comma-separated profiles to rotate per attempt (e.g. `firefox147,chrome136`) |
+| `III_LIMIT_RETRY_WINDOW` | seconds a request may keep retrying rate-limited exits (default `0` = off) |
+| `III_LIMIT_RETRY_INTERVAL` | seconds between bounded limit-retry rounds (default `15`) |
+| `III_DOUBLE_LAYER_SCRIPT` | optional external helper creating chained exits in `exit_file` when the pool is empty |
 | `III_TIMEOUT` | per-attempt timeout in seconds (default `300`) |
 | `III_TIMEOUT_CAP` | launcher `C:\opencode\relay.py` clamps `III_TIMEOUT` to this value (default `300`; `0` disables) |
 | `III_MAX_PARALLEL` | concurrent upstream attempts (default `4`) |
@@ -668,6 +732,9 @@ outside the gretong home; `sync-nine-router` writes timestamped
 Settings in `store/iii.json` (written by `gretong iii set KEY VALUE`):
 `enabled`, `transport`, `direct_user_agent`, `cli`, `profile`, `work`, `exits`, `exit_file`, `timeout_s`,
 `max_parallel`, `max_queue`, `queue_timeout_s`, `limit_cooldown_s`,
+`exit_policy`, `exit_weights`, `rotate_headers`, `curl_impersonate`,
+`curl_impersonate_target`, `curl_impersonate_targets`, `limit_retry_window_s`,
+`limit_retry_interval_s`, `double_layer_script`,
 `persist_state`, `fallback_base_url`, `fallback_model`, `fallback_models`, `fallback_token`,
 `fallback_timeout_s`, `fallback_first`, `direct_first`, `direct_cooldown_s`, `exit_cooldown_s`,
 `models_url`, `models_ttl_s`, `verify_cli_models`, `cli_probe_timeout_s`,

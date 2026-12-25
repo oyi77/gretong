@@ -23,6 +23,7 @@ from aiohttp.test_utils import TestClient, TestServer  # noqa: E402
 from gretong.catalog import Catalog  # noqa: E402
 from gretong.config import Config  # noqa: E402
 from gretong.iii import (  # noqa: E402
+    DEFAULT_IMPERSONATE_TARGETS,
     IiiBusyError,
     IiiCatalog,
     IiiCompletion,
@@ -30,9 +31,15 @@ from gretong.iii import (  # noqa: E402
     IiiEngine,
     IiiError,
     IiiRuntime,
+    _curl_argv,
+    _direct_headers,
     _format_cli_error_event,
+    _is_failover_error,
+    _is_rotation_transport_error,
     _limit_wait,
+    _sanitize_upstream_headers,
     classify_iii_error,
+    curl_impersonate_path,
     effective_exits,
     warp_exit_urls,
 )
@@ -57,7 +64,10 @@ _ENV_KEYS = (
     "III_TRANSPORT", "III_DIRECT_USER_AGENT",
     "III_INCLUDE_WARP", "III_ROTATE_ON_LIMIT", "III_ROTATE_SCRIPT",
     "III_ROTATE_TIMEOUT", "III_ROTATE_MIN_INTERVAL", "III_ROTATE_MAX_PER_REQUEST",
-    "GRETONG_ROTATE_SCRIPT",
+    "GRETONG_ROTATE_SCRIPT", "III_EXIT_POLICY", "III_EXIT_WEIGHTS",
+    "III_ROTATE_HEADERS", "III_CURL_IMPERSONATE", "III_CURL_IMPERSONATE_TARGET",
+    "III_CURL_IMPERSONATE_TARGETS", "III_LIMIT_RETRY_WINDOW",
+    "III_LIMIT_RETRY_INTERVAL", "III_DOUBLE_LAYER_SCRIPT", "CURL_IMPERSONATE",
 )
 
 
@@ -1055,6 +1065,11 @@ class DirectTransportTests(ReliabilityBase, unittest.IsolatedAsyncioTestCase):
                 health = json.loads(resp.read())
             self.assertEqual(health["transport"], "direct")
             self.assertTrue(health["ok"])
+            self.assertEqual(health["exit_pool"]["policy"], "rotate")
+            self.assertIn("identity", health)
+            self.assertIn("window_s", health["limit_retry"])
+            self.assertEqual(health["double_layer_script"], "")
+            self.assertIn("enabled", health["rotation"])
         finally:
             relay.shutdown()
             relay.server_close()
@@ -1976,11 +1991,438 @@ class DirectProxyRotationTests(ReliabilityBase, unittest.IsolatedAsyncioTestCase
         self.assertIsNone(engine._rotation_target(cfg, f"socks5://127.0.0.1:{socks.port}"))
 
 
+_FAKE_CURL = '''
+import json, os, sys
+args = sys.argv[1:]
+body = sys.stdin.buffer.read()
+try:
+    payload = json.loads(body.decode("utf-8"))
+except Exception:
+    payload = {}
+with open(os.environ["FAKE_CURL_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(json.dumps({"args": args, "body": payload}) + "\\n")
+mode = os.environ.get("FAKE_CURL_MODE", "ok")
+out = sys.stdout.buffer
+if mode == "error":
+    sys.stderr.write("curl: (7) Failed to connect to 127.0.0.1 port 9\\n")
+    sys.exit(7)
+if mode == "limit":
+    data = json.dumps({"type": "error", "error": {"type": "FreeUsageLimitError", "message": "Free usage limit reached."}}).encode()
+    out.write(b"HTTP/1.1 429 Too Many Requests\\r\\nRetry-After: 7\\r\\nContent-Type: application/json\\r\\nContent-Length: " + str(len(data)).encode() + b"\\r\\n\\r\\n" + data)
+    sys.exit(0)
+model = payload.get("model", "big-pickle")
+if payload.get("stream"):
+    out.write(b"HTTP/1.1 200 OK\\r\\nContent-Type: text/event-stream\\r\\n\\r\\n")
+    chunk = {"id": "curl-s", "object": "chat.completion.chunk", "created": 1, "model": model, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "CURL STREAM"}, "finish_reason": None}]}
+    out.write(("data: " + json.dumps(chunk) + "\\n\\n").encode())
+    out.write(b"data: [DONE]\\n\\n")
+    out.flush()
+else:
+    data = json.dumps({"id": "curl-j", "object": "chat.completion", "model": model, "choices": [{"index": 0, "message": {"role": "assistant", "content": "CURL JSON"}, "finish_reason": "stop"}]}).encode()
+    out.write(b"HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n\\r\\n" + data)
+'''
+
+
+class EgressPoolUpgradeTests(ReliabilityBase, unittest.IsolatedAsyncioTestCase):
+    """Vision-style egress pool: policy, failover, retry window, identity, curl."""
+
+    async def asyncSetUp(self) -> None:
+        ReliabilityBase.setUp(self)
+
+    async def asyncTearDown(self) -> None:
+        ReliabilityBase.tearDown(self)
+
+    def _mock(self, respond):  # noqa: ANN001, ANN202
+        server, thread, base, requests = _start_mock(respond)
+        self.addCleanup(DirectTransportTests._stop, server, thread)
+        return base, requests
+
+    def _socks(self) -> MockSocks5Proxy:
+        proxy = MockSocks5Proxy()
+        self.addCleanup(proxy.close)
+        return proxy
+
+    def _plain_tls(self) -> None:
+        import gretong.iii as iii_mod
+
+        saved = iii_mod._SSL_CONTEXT
+        iii_mod._SSL_CONTEXT = _PlainTLSContext()
+        self.addCleanup(setattr, iii_mod, "_SSL_CONTEXT", saved)
+
+    def _engine(self, cfg: IiiConfig) -> IiiEngine:
+        return IiiEngine(self._catalog(cfg), config_loader=lambda: cfg)
+
+    def _fake_curl(self) -> tuple[Path, Path]:
+        script = self.home / "fake-curl.py"
+        log = self.home / "fake-curl.log"
+        script.write_text(_FAKE_CURL, encoding="utf-8")
+        os.environ["FAKE_CURL_LOG"] = str(log)
+        self.addCleanup(os.environ.pop, "FAKE_CURL_LOG", None)
+        self.addCleanup(os.environ.pop, "FAKE_CURL_MODE", None)
+        return script, log
+
+    def test_exit_pool_policies_rotate_sticky_and_weighted_random(self) -> None:
+        exits = ["http://a.test:1", "http://b.test:2", "http://c.test:3"]
+        rotate_cfg = IiiConfig(
+            enabled=True, transport="direct", exits=exits, include_warp=False,
+            exit_policy="rotate", direct_first=False, persist_state=False,
+        )
+        engine = self._engine(rotate_cfg)
+        self.assertEqual(engine.route_plan(rotate_cfg), [*exits, None])
+        self.assertEqual(engine.route_plan(rotate_cfg), [exits[1], exits[2], exits[0], None])
+        engine._cooldowns[exits[1]] = time.time() + 60.0
+        self.assertEqual(engine.route_plan(rotate_cfg), [exits[2], exits[0], None])
+
+        sticky_cfg = IiiConfig(
+            enabled=True, transport="direct", exits=exits, include_warp=False,
+            exit_policy="sticky", direct_first=False, persist_state=False,
+        )
+        sticky = self._engine(sticky_cfg)
+        self.assertEqual(sticky.route_plan(sticky_cfg)[0], exits[0])
+        sticky._mark_success(exits[1], sticky_cfg)
+        self.assertEqual(sticky.route_plan(sticky_cfg)[0], exits[1])
+        # Once the sticky exit cools, the next healthy exit takes over.
+        sticky._mark_failure(sticky_cfg, exits[1], "limited", retry_after=60.0)
+        self.assertEqual(sticky.route_plan(sticky_cfg), [exits[0], exits[2], None])
+        sticky._mark_success(exits[2], sticky_cfg)
+        self.assertEqual(sticky.route_plan(sticky_cfg)[0], exits[2])
+
+        random_cfg = IiiConfig(
+            enabled=True, transport="direct", exits=exits, include_warp=False,
+            exit_policy="random", direct_first=False, persist_state=False,
+            exit_weights={exits[0]: 0.01, exits[1]: 1000.0, exits[2]: 1.0},
+        )
+        rand_engine = self._engine(random_cfg)
+        firsts = [rand_engine.route_plan(random_cfg)[0] for _ in range(30)]
+        self.assertGreater(firsts.count(exits[1]), 25)
+        rand_engine._mark_success(exits[1], random_cfg)
+        self.assertNotEqual(rand_engine.route_plan(random_cfg)[0], exits[1])
+        for key in exits:
+            rand_engine._cooldowns[key] = time.time() + 60.0
+        self.assertEqual(rand_engine.route_plan(random_cfg), [None])
+
+    def test_direct_headers_strip_forwarding_and_rotate_identity(self) -> None:
+        cfg = IiiConfig(
+            enabled=True, transport="direct", exits=[], include_warp=False,
+            persist_state=False, models_url="https://opencode.ai/inference/openai/v1/models",
+        )
+        h0 = _direct_headers(cfg, False, 0)
+        h1 = _direct_headers(cfg, False, 1)
+        self.assertEqual(h0["Authorization"], "Bearer public")
+        self.assertEqual(h0["User-Agent"], "opencode/latest/2.2.7/cli")
+        self.assertEqual(h0["x-opencode-client"], "cli")
+        self.assertNotEqual(h0["Accept-Language"], h1["Accept-Language"])
+        for header in ("X-Forwarded-For", "x-real-ip", "Forwarded", "Via"):
+            self.assertNotIn(header.lower(), {key.lower() for key in h0})
+        dirty = {
+            "Authorization": "Bearer public", "Content-Type": "application/json",
+            "X-Forwarded-For": "1.2.3.4", "Forwarded": "for=1.2.3.4", "Via": "1.1 edge",
+            "X-Real-IP": "1.2.3.4", "Proxy-Authorization": "Basic secret", "X-Forwarded-Host": "evil",
+        }
+        self.assertEqual(
+            _sanitize_upstream_headers(dirty),
+            {"Authorization": "Bearer public", "Content-Type": "application/json"},
+        )
+        # curl-impersonate supplies its own browser headers; no CLI UA is forced.
+        curl_headers = _direct_headers(cfg, False, 0, for_curl=True)
+        self.assertNotIn("User-Agent", curl_headers)
+        self.assertEqual(curl_headers.get("x-opencode-client"), "cli")
+        cfg.rotate_headers = False
+        self.assertNotIn("Accept-Language", _direct_headers(cfg, False, 0))
+
+    async def test_direct_attempts_rotate_identity_and_never_forward_headers(self) -> None:
+        base, requests = self._mock(
+            lambda handler, body, reqs: DirectProxyRotationTests._ok_chunk(handler, "IDENTITY OK")
+        )
+        cfg = IiiConfig(
+            enabled=True, transport="direct", exits=[], include_warp=False, direct_first=True,
+            rotate_on_limit=False, timeout_s=10, persist_state=False, models_url=base + "/v1/models",
+        )
+        engine = self._engine(cfg)
+        for text in ("one", "two"):
+            out = await engine.complete("@grt/iii/" + BIG, {"messages": [{"role": "user", "content": text}]})
+            assert out.data is not None
+            self.assertEqual(out.data["choices"][0]["message"]["content"], "IDENTITY OK")
+        self.assertEqual(len(requests), 2)
+        self.assertNotEqual(requests[0]["headers"]["accept-language"], requests[1]["headers"]["accept-language"])
+        for sent in requests:
+            headers = sent["headers"]
+            for prefix in ("x-forwarded", "x-real-ip", "forwarded", "proxy-authorization"):
+                self.assertFalse(any(key.startswith(prefix) or key == prefix for key in headers), headers)
+
+    async def test_failover_on_407_502_503_504_and_stream_503(self) -> None:
+        for status in (407, 502, 503, 504):
+            self.assertTrue(_is_failover_error(f"upstream [iii:status={status}]"))
+        self.assertFalse(_is_failover_error("bad request [iii:status=400]"))
+        for status in (407, 502, 503, 504):
+            with self.subTest(status=status):
+                state = {"calls": 0}
+
+                def respond(handler: BaseHTTPRequestHandler, body: dict[str, Any], reqs: list[Any],
+                            status: int = status, state: dict[str, int] = state) -> None:
+                    state["calls"] += 1
+                    if state["calls"] == 1:
+                        _send_json(handler, status, {"error": {"message": f"busy {status}"}})
+                    else:
+                        DirectProxyRotationTests._ok_chunk(handler, f"OK {status}")
+
+                base, requests = self._mock(respond)
+                socks1 = self._socks()
+                socks2 = self._socks()
+                self._plain_tls()
+                cfg = IiiConfig(
+                    enabled=True, transport="direct",
+                    exits=[f"socks5://127.0.0.1:{socks1.port}", f"socks5://127.0.0.1:{socks2.port}"],
+                    include_warp=False, rotate_on_limit=False, direct_first=False,
+                    timeout_s=10, persist_state=False,
+                    models_url=base.replace("http://", "https://") + "/v1/models",
+                )
+                engine = self._engine(cfg)
+                out = await engine.complete("@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "hi"}]})
+                assert out.data is not None
+                self.assertEqual(out.data["choices"][0]["message"]["content"], f"OK {status}")
+                self.assertEqual(len(requests), 2)
+                self.assertGreaterEqual(len(socks1.connects), 1)
+                self.assertGreaterEqual(len(socks2.connects), 1)
+                self.assertEqual(engine.stats["attempts"], 2)
+                self.assertEqual(engine.stats["ok"], 1)
+
+        # Pre-commit stream failures fail over once per exit too.
+        stream_state = {"calls": 0}
+
+        def stream_respond(handler: BaseHTTPRequestHandler, body: dict[str, Any], reqs: list[Any]) -> None:
+            stream_state["calls"] += 1
+            if stream_state["calls"] == 1:
+                _send_json(handler, 503, {"error": {"message": "edge down"}})
+                return
+            chunk = {"id": "cmpl-503", "object": "chat.completion.chunk", "created": 1, "model": body.get("model")}
+            _send_sse(handler, [
+                {**chunk, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "STREAM AFTER 503"}, "finish_reason": None}]},
+                {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                b"data: [DONE]\n\n",
+            ])
+
+        base, requests = self._mock(stream_respond)
+        socks1 = self._socks()
+        socks2 = self._socks()
+        self._plain_tls()
+        cfg = IiiConfig(
+            enabled=True, transport="direct",
+            exits=[f"socks5://127.0.0.1:{socks1.port}", f"socks5://127.0.0.1:{socks2.port}"],
+            include_warp=False, rotate_on_limit=False, direct_first=False,
+            timeout_s=10, persist_state=False,
+            models_url=base.replace("http://", "https://") + "/v1/models",
+        )
+        engine = self._engine(cfg)
+        completion = await engine.complete(
+            "@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "stream"}]}, stream=True,
+        )
+        text = b"".join([chunk async for chunk in completion.chunks]).decode("utf-8")  # type: ignore[union-attr]
+        self.assertIn("STREAM AFTER 503", text)
+        self.assertTrue(text.rstrip().endswith("data: [DONE]"))
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(engine.stats["attempts"], 2)
+        self.assertEqual(engine.stats["active"], 0)
+
+    async def test_short_limit_retry_window_recovers_when_cooldown_expires(self) -> None:
+        state = {"calls": 0}
+
+        def respond(handler: BaseHTTPRequestHandler, body: dict[str, Any], reqs: list[Any]) -> None:
+            state["calls"] += 1
+            if state["calls"] == 1:
+                _send_json(
+                    handler, 429,
+                    {"type": "error", "error": {"type": "FreeUsageLimitError", "message": "limit"}},
+                    {"Retry-After": "1"},
+                )
+            else:
+                DirectProxyRotationTests._ok_chunk(handler, "AFTER SHORT WAIT")
+
+        base, requests = self._mock(respond)
+        cfg = IiiConfig(
+            enabled=True, transport="direct", exits=[], include_warp=False, direct_first=True,
+            rotate_on_limit=False, timeout_s=10, persist_state=False, models_url=base + "/v1/models",
+            limit_retry_window_s=1.6, limit_retry_interval_s=0.05,
+        )
+        engine = self._engine(cfg)
+        started = time.monotonic()
+        out = await engine.complete("@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "wait"}]})
+        elapsed = time.monotonic() - started
+        assert out.data is not None
+        self.assertEqual(out.data["choices"][0]["message"]["content"], "AFTER SHORT WAIT")
+        self.assertEqual(len(requests), 2)
+        self.assertGreaterEqual(elapsed, 0.85)
+        self.assertGreaterEqual(engine.stats["limit_retries"], 1)
+        self.assertEqual(engine.stats["ok"], 1)
+        self.assertNotIn("direct", engine.cooldowns())
+
+        # No wait when cooldowns cannot expire and no fresh exit is possible.
+        base2, requests2 = self._mock(lambda handler, body, reqs: DirectProxyRotationTests._limit(handler))
+        cfg_no_wait = IiiConfig(
+            enabled=True, transport="direct", exits=[], include_warp=False, direct_first=True,
+            rotate_on_limit=False, timeout_s=10, persist_state=False, models_url=base2 + "/v1/models",
+            limit_retry_window_s=0.3, limit_retry_interval_s=0.05,
+        )
+        engine2 = self._engine(cfg_no_wait)
+        started = time.monotonic()
+        with self.assertRaises(IiiError) as ctx:
+            await engine2.complete("@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "nowait"}]})
+        self.assertLess(time.monotonic() - started, 0.25)
+        self.assertEqual(len(requests2), 1)
+        self.assertEqual(engine2.stats["limit_retries"], 0)
+        self.assertTrue(ctx.exception.limit)
+        self.assertGreaterEqual(float(ctx.exception.retry_after_s or 0), 80.0)
+
+    async def test_curl_impersonate_backend_json_stream_proxy_and_errors(self) -> None:
+        script, log = self._fake_curl()
+        cfg = IiiConfig(
+            enabled=True, transport="direct", exits=[], include_warp=False, direct_first=True,
+            rotate_on_limit=False, timeout_s=10, persist_state=False,
+            models_url="https://opencode.ai/inference/openai/v1/models",
+            curl_impersonate=str(script), curl_impersonate_targets=list(DEFAULT_IMPERSONATE_TARGETS),
+            rotate_headers=True,
+        )
+        self.assertEqual(curl_impersonate_path(cfg), script)
+        engine = self._engine(cfg)
+        out = await engine.complete("@grt/iii/" + BIG, {
+            "messages": [{"role": "user", "content": "curl json"}], "temperature": 0.0,
+        })
+        assert out.data is not None
+        self.assertEqual(out.data["choices"][0]["message"]["content"], "CURL JSON")
+        entry0 = json.loads(log.read_text(encoding="utf-8").splitlines()[0])
+        args0 = entry0["args"]
+        self.assertEqual(args0[args0.index("--impersonate") + 1], "firefox147")
+        self.assertIn("--noproxy", args0)
+        self.assertIn("*", args0)
+        self.assertEqual(entry0["body"]["messages"], [{"role": "user", "content": "curl json"}])
+        sent_headers = [args0[i + 1].lower() for i, arg in enumerate(args0) if arg == "-H" and i + 1 < len(args0)]
+        self.assertTrue(any(item.startswith("authorization: bearer public") for item in sent_headers))
+        self.assertFalse(any(
+            item.startswith(("x-forwarded", "forwarded:", "via:", "x-real-ip:")) for item in sent_headers
+        ))
+
+        completion = await engine.complete(
+            "@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "curl stream"}]}, stream=True,
+        )
+        text = b"".join([chunk async for chunk in completion.chunks]).decode("utf-8")  # type: ignore[union-attr]
+        self.assertIn("CURL STREAM", text)
+        self.assertTrue(text.rstrip().endswith("data: [DONE]"))
+        entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        args1 = entries[1]["args"]
+        self.assertEqual(args1[args1.index("--impersonate") + 1], "chrome136")
+        self.assertIn("-N", args1)
+        self.assertEqual(entries[1]["body"]["stream"], True)
+
+        socks_argv = _curl_argv(cfg, script, "socks5://user:p%40ss@127.0.0.1:1080", False, 0)
+        self.assertIn("socks5h://user:p%40ss@127.0.0.1:1080", socks_argv)
+        http_argv = _curl_argv(cfg, script, "http://127.0.0.1:8123", False, 0)
+        self.assertIn("http://127.0.0.1:8123", http_argv)
+
+        os.environ["FAKE_CURL_MODE"] = "error"
+        data, error = await engine._direct_attempt_json(cfg, BIG, {"messages": [{"role": "user", "content": "x"}]}, None)
+        self.assertIsNone(data)
+        self.assertIn("curl-impersonate:", error)
+        self.assertTrue(_is_rotation_transport_error(error))
+
+        os.environ["FAKE_CURL_MODE"] = "limit"
+        with self.assertRaises(IiiError) as ctx:
+            await engine.complete("@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "limit"}]})
+        self.assertTrue(ctx.exception.limit)
+        self.assertGreaterEqual(float(ctx.exception.retry_after_s or 0), 6.0)
+        self.assertIn("direct", engine.cooldowns())
+
+    async def test_double_layer_script_supplies_chained_exits_when_pool_is_empty(self) -> None:
+        base, requests = self._mock(
+            lambda handler, body, reqs: DirectProxyRotationTests._ok_chunk(handler, "VIA CHAIN")
+        )
+        socks = self._socks()
+        self._plain_tls()
+        exit_file = self.home / "chain-exits.txt"
+        marker = self.home / "chain-ran.txt"
+        script = self.home / "fake-chain.py"
+        script.write_text(
+            "import os, pathlib\n"
+            "pathlib.Path(os.environ['FAKE_CHAIN_EXIT_FILE']).write_text(\n"
+            "    os.environ['FAKE_CHAIN_ROUTE'] + '\\n', encoding='utf-8')\n"
+            "pathlib.Path(os.environ['FAKE_CHAIN_MARKER']).write_text('ran', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        os.environ["FAKE_CHAIN_EXIT_FILE"] = str(exit_file)
+        os.environ["FAKE_CHAIN_ROUTE"] = f"socks5://127.0.0.1:{socks.port}"
+        os.environ["FAKE_CHAIN_MARKER"] = str(marker)
+        for key in ("FAKE_CHAIN_EXIT_FILE", "FAKE_CHAIN_ROUTE", "FAKE_CHAIN_MARKER"):
+            self.addCleanup(os.environ.pop, key, None)
+        cfg = IiiConfig(
+            enabled=True, transport="direct", exits=[], include_warp=False, exit_file=str(exit_file),
+            double_layer_script=str(script), rotate_on_limit=False, direct_first=False,
+            timeout_s=10, persist_state=False,
+            models_url=base.replace("http://", "https://") + "/v1/models",
+        )
+        engine = self._engine(cfg)
+        out = await engine.complete("@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "chain"}]})
+        assert out.data is not None
+        self.assertEqual(out.data["choices"][0]["message"]["content"], "VIA CHAIN")
+        self.assertEqual(marker.read_text(encoding="utf-8"), "ran")
+        self.assertGreaterEqual(len(socks.connects), 1)
+        self.assertEqual(len(requests), 1)
+        # The next request reuses the chained exit; the helper is not rerun.
+        marker.unlink()
+        out2 = await engine.complete("@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "again"}]})
+        assert out2.data is not None
+        self.assertFalse(marker.exists())
+        self.assertEqual(engine.stats["ok"], 2)
+        health = await engine.health()
+        self.assertEqual(health["double_layer_script"], str(script))
+
+    def test_new_pool_config_roundtrip_and_env_overrides(self) -> None:
+        cfg = IiiConfig(
+            exit_policy="random",
+            exit_weights={"http://127.0.0.1:8123": 2.5, "socks5://127.0.0.1:1080": 0.5},
+            rotate_headers=False,
+            curl_impersonate="auto",
+            curl_impersonate_target="chrome136",
+            curl_impersonate_targets=["firefox147", "chrome136"],
+            limit_retry_window_s=30.0,
+            limit_retry_interval_s=5.0,
+            double_layer_script="chain.ps1",
+        )
+        cfg.save()
+        loaded = IiiConfig.load()
+        self.assertEqual(loaded.exit_policy, "random")
+        self.assertEqual(loaded.exit_weights, {"http://127.0.0.1:8123": 2.5, "socks5://127.0.0.1:1080": 0.5})
+        self.assertFalse(loaded.rotate_headers)
+        self.assertEqual(loaded.curl_impersonate, "auto")
+        self.assertEqual(loaded.curl_impersonate_target, "chrome136")
+        self.assertEqual(loaded.curl_impersonate_targets, ["firefox147", "chrome136"])
+        self.assertEqual(loaded.limit_retry_window_s, 30.0)
+        self.assertEqual(loaded.limit_retry_interval_s, 5.0)
+        self.assertEqual(loaded.double_layer_script, "chain.ps1")
+
+        os.environ["III_EXIT_POLICY"] = "sticky"
+        os.environ["III_EXIT_WEIGHTS"] = "http://a.test:1=3;http://b.test:2=1"
+        os.environ["III_ROTATE_HEADERS"] = "0"
+        os.environ["III_CURL_IMPERSONATE"] = "off"
+        os.environ["III_CURL_IMPERSONATE_TARGETS"] = "chrome136"
+        os.environ["III_LIMIT_RETRY_WINDOW"] = "12.5"
+        os.environ["III_LIMIT_RETRY_INTERVAL"] = "2.5"
+        os.environ["III_DOUBLE_LAYER_SCRIPT"] = "chain.sh"
+        overridden = IiiConfig.load()
+        self.assertEqual(overridden.exit_policy, "sticky")
+        self.assertEqual(overridden.exit_weights, {"http://a.test:1": 3.0, "http://b.test:2": 1.0})
+        self.assertFalse(overridden.rotate_headers)
+        self.assertEqual(overridden.curl_impersonate, "")
+        self.assertEqual(overridden.curl_impersonate_targets, ["chrome136"])
+        self.assertEqual(overridden.limit_retry_window_s, 12.5)
+        self.assertEqual(overridden.limit_retry_interval_s, 2.5)
+        self.assertEqual(overridden.double_layer_script, "chain.sh")
+
+
 def load_tests(loader, tests, pattern):  # noqa: ANN001
     suite = unittest.TestSuite()
     for case in (
         RetryAfterParsingTests, EngineReliabilityTests, DirectTransportTests,
-        DirectProxyRotationTests, RelayFallbackTests, GatewayFallbackTests,
+        DirectProxyRotationTests, EgressPoolUpgradeTests, RelayFallbackTests,
+        GatewayFallbackTests,
     ):
         suite.addTests(loader.loadTestsFromTestCase(case))
     return suite

@@ -34,13 +34,16 @@ from __future__ import annotations
 import asyncio
 import base64
 import http.client
+import io
 import ipaddress
 import json
 import os
+import random
 import re
 import shutil
 import socket
 import ssl
+import subprocess
 import sys
 import tempfile
 import threading
@@ -51,7 +54,7 @@ from email.utils import parsedate_to_datetime
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from . import __version__
 from .paths import ensure_home, home_dir, store_dir, warp_dir
@@ -68,7 +71,35 @@ DEFAULT_EXITS = ["http://127.0.0.1:8123", "http://127.0.0.1:8125"]
 # header (no account, token or local state is involved).
 DIRECT_USER_AGENT = "opencode/latest/2.2.7/cli"
 TRANSPORTS = ("direct", "cli")
+EXIT_POLICIES = ("rotate", "sticky", "random")
 MAX_ERROR_BODY = 65536
+
+# Headers that must never leak from callers to the upstream inference edge.
+# The direct bridge builds its upstream headers from scratch; this list is
+# also applied as a final guard before a request leaves the process.
+_STRIPPED_UPSTREAM_HEADERS = frozenset({
+    "forwarded", "via", "x-real-ip", "x-forwarded-for", "x-forwarded-host",
+    "x-forwarded-proto", "x-forwarded-port", "x-forwarded-server", "true-client-ip",
+    "cf-connecting-ip", "cf-ipcountry", "x-client-ip", "x-cluster-client-ip",
+    "proxy-authorization", "proxy-connection", "keep-alive", "te", "trailer",
+    "transfer-encoding", "upgrade",
+})
+
+# Light browser-like header identities rotated per attempt (when
+# ``rotate_headers`` is enabled).  They only vary harmless accept-language
+# hints; TLS/HTTP2 fingerprint rotation comes from curl-impersonate below.
+_HEADER_IDENTITIES: tuple[dict[str, str], ...] = (
+    {"Accept-Language": "en-US,en;q=0.9"},
+    {"Accept-Language": "en-US,en;q=0.8"},
+    {"Accept-Language": "en-GB,en;q=0.9"},
+    {"Accept-Language": "en;q=0.9"},
+)
+DEFAULT_IMPERSONATE_TARGET = "firefox147"
+DEFAULT_IMPERSONATE_TARGETS = ("firefox147", "chrome136")
+# Statuses where Vision-style pools immediately try another exit (or a
+# pre-commit stream on another exit).  429 is handled specially via cooldowns
+# and rotation; 4xx request-shape errors are returned without burning exits.
+FAILOVER_STATUSES = frozenset({401, 403, 407, 408, 409, 425, 429, 500, 502, 503, 504})
 
 
 def canonical_iii(model_id: str) -> str:
@@ -196,6 +227,41 @@ def _split_exits(value: Any) -> list[str]:
     return out
 
 
+def _parse_exit_weights(value: Any) -> dict[str, float]:
+    """Normalise exit weights from a dict, JSON object or ``url=w;url=w`` text."""
+    raw: dict[str, Any] = {}
+    if isinstance(value, dict):
+        raw = dict(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return {}
+        if text.startswith("{"):
+            try:
+                data = json.loads(text)
+            except Exception:
+                data = {}
+            if isinstance(data, dict):
+                raw = data
+        else:
+            for part in re.split(r"[;,]", text):
+                if "=" in part:
+                    key, weight = part.rsplit("=", 1)
+                    raw[key] = weight
+    out: dict[str, float] = {}
+    for key, weight in raw.items():
+        normalized = normalize_exit(key)
+        if not normalized:
+            continue
+        try:
+            number = float(weight)
+        except (TypeError, ValueError):
+            continue
+        if number > 0:
+            out[normalized] = number
+    return out
+
+
 _BIND_RE = re.compile(r"^\s*BindAddress\s*=\s*(\S+)\s*$", re.IGNORECASE)
 
 
@@ -284,6 +350,12 @@ class IiiConfig:
     profile: str = ""
     work: str = ""
     exits: list[str] = field(default_factory=lambda: list(DEFAULT_EXITS))
+    # Exit pool selection across ``exits``: ``rotate`` = round-robin (legacy
+    # default), ``sticky`` = stay on the last healthy exit until it fails,
+    # ``random`` = weighted random without immediate repeat.  Unhealthy or
+    # cooling exits are always skipped first.
+    exit_policy: str = "rotate"
+    exit_weights: dict[str, float] = field(default_factory=dict)
     # Auto-discover local WARP wireproxy SOCKS5 slots (warp/*.conf) for the
     # direct transport; they are appended to ``exits`` and rotated on 429.
     include_warp: bool = True
@@ -297,6 +369,22 @@ class IiiConfig:
     direct_first: bool = True
     direct_cooldown_s: float = 60.0
     exit_cooldown_s: float = 120.0
+    # Bounded silent retry while every route is rate-limited (Vision-style
+    # short window).  0 disables waiting inside the request.
+    limit_retry_window_s: float = 0.0
+    limit_retry_interval_s: float = 15.0
+    # Rotate browser-like identity headers per attempt, and optionally the
+    # curl-impersonate TLS/HTTP2 profile (when ``curl_impersonate`` is set).
+    rotate_headers: bool = True
+    # Path to ``curl-impersonate``, or "auto" to find the bundled binary.
+    # Empty / "off" keeps the pure-stdlib HTTP transport.
+    curl_impersonate: str = ""
+    curl_impersonate_target: str = DEFAULT_IMPERSONATE_TARGET
+    curl_impersonate_targets: list[str] = field(default_factory=list)
+    # Optional external helper for double-layer exits (e.g. WARP-over-Psiphon).
+    # Bundled wireproxy/usque cannot chain through an upstream proxy; this hook
+    # runs your helper when the pool is empty and then re-reads exit_file.
+    double_layer_script: str = ""
     # Bounded queue + quota cooldown defaults.
     max_queue: int = 64
     queue_timeout_s: float = 20.0
@@ -370,6 +458,7 @@ class IiiConfig:
             ("limit_cooldown_s", float), ("fallback_timeout_s", float),
             ("rotate_timeout_s", float), ("rotate_min_interval_s", float),
             ("rotate_max_per_request", int),
+            ("limit_retry_window_s", float), ("limit_retry_interval_s", float),
         ):
             if raw.get(key) is not None:
                 try:
@@ -379,22 +468,26 @@ class IiiConfig:
         for key in (
             "direct_first", "verify_cli_models", "strict_models", "sync_nine_router",
             "persist_state", "fallback_first", "include_warp", "rotate_on_limit",
+            "rotate_headers",
         ):
             if key in raw:
                 setattr(cfg, key, bool(raw[key]))
         for key in (
             "models_url", "default_model", "relay_token", "nine_router_db",
             "exit_file", "fallback_base_url", "fallback_model", "fallback_token",
-            "rotate_script",
+            "rotate_script", "exit_policy", "curl_impersonate",
+            "curl_impersonate_target", "double_layer_script",
         ):
             if key in raw and raw.get(key) is not None:
                 setattr(cfg, key, str(raw[key]))
         for key in ("nine_router_combo", "nine_router_prefix"):
             if raw.get(key):
                 setattr(cfg, key, str(raw[key]))
-        for key in ("pinned_models", "exclude_models", "fallback_models"):
+        for key in ("pinned_models", "exclude_models", "fallback_models", "curl_impersonate_targets"):
             if isinstance(raw.get(key), list):
                 setattr(cfg, key, [str(x).strip() for x in raw[key] if str(x).strip()])
+        if isinstance(raw.get("exit_weights"), dict):
+            cfg.exit_weights = _parse_exit_weights(raw["exit_weights"])
 
         # Environment overrides (same names as the legacy relay where possible).
         if os.environ.get("III_TRANSPORT"):
@@ -435,6 +528,8 @@ class IiiConfig:
             ("III_ROTATE_TIMEOUT", "rotate_timeout_s", float),
             ("III_ROTATE_MIN_INTERVAL", "rotate_min_interval_s", float),
             ("III_ROTATE_MAX_PER_REQUEST", "rotate_max_per_request", int),
+            ("III_LIMIT_RETRY_WINDOW", "limit_retry_window_s", float),
+            ("III_LIMIT_RETRY_INTERVAL", "limit_retry_interval_s", float),
         ):
             if os.environ.get(env_name):
                 try:
@@ -447,6 +542,10 @@ class IiiConfig:
             ("III_FALLBACK_MODEL", "fallback_model"),
             ("III_FALLBACK_TOKEN", "fallback_token"),
             ("III_ROTATE_SCRIPT", "rotate_script"),
+            ("III_EXIT_POLICY", "exit_policy"),
+            ("III_CURL_IMPERSONATE", "curl_impersonate"),
+            ("III_CURL_IMPERSONATE_TARGET", "curl_impersonate_target"),
+            ("III_DOUBLE_LAYER_SCRIPT", "double_layer_script"),
         ):
             if os.environ.get(env_name):
                 setattr(cfg, key, os.environ[env_name])
@@ -454,6 +553,12 @@ class IiiConfig:
             cfg.fallback_models = [
                 part.strip() for part in os.environ["III_FALLBACK_MODELS"].split(",") if part.strip()
             ]
+        if os.environ.get("III_CURL_IMPERSONATE_TARGETS"):
+            cfg.curl_impersonate_targets = [
+                part.strip() for part in os.environ["III_CURL_IMPERSONATE_TARGETS"].split(",") if part.strip()
+            ]
+        if os.environ.get("III_EXIT_WEIGHTS"):
+            cfg.exit_weights = _parse_exit_weights(os.environ["III_EXIT_WEIGHTS"])
         parsed_persist = _bool_env("III_PERSIST_STATE")
         if parsed_persist is not None:
             cfg.persist_state = parsed_persist
@@ -465,6 +570,7 @@ class IiiConfig:
             ("fallback_first", "III_FALLBACK_FIRST"),
             ("include_warp", "III_INCLUDE_WARP"),
             ("rotate_on_limit", "III_ROTATE_ON_LIMIT"),
+            ("rotate_headers", "III_ROTATE_HEADERS"),
         ):
             parsed = _bool_env(env_name)
             if parsed is not None:
@@ -505,6 +611,24 @@ class IiiConfig:
         cfg.rotate_timeout_s = max(5.0, float(cfg.rotate_timeout_s or 90.0))
         cfg.rotate_min_interval_s = max(0.0, float(cfg.rotate_min_interval_s if cfg.rotate_min_interval_s is not None else 20.0))
         cfg.rotate_max_per_request = max(0, int(cfg.rotate_max_per_request if cfg.rotate_max_per_request is not None else 2))
+        cfg.exit_policy = str(cfg.exit_policy or "rotate").strip().lower()
+        if cfg.exit_policy not in EXIT_POLICIES:
+            cfg.exit_policy = "rotate"
+        cfg.exit_weights = _parse_exit_weights(cfg.exit_weights)
+        cfg.limit_retry_window_s = max(0.0, float(cfg.limit_retry_window_s or 0.0))
+        cfg.limit_retry_interval_s = max(0.05, float(cfg.limit_retry_interval_s or 15.0))
+        raw_curl = str(cfg.curl_impersonate or "").strip()
+        if raw_curl.lower() in ("", "off", "none", "0", "false", "no", "disabled"):
+            cfg.curl_impersonate = ""
+        elif raw_curl.lower() in ("auto", "1", "true", "on", "yes"):
+            cfg.curl_impersonate = "auto"
+        else:
+            cfg.curl_impersonate = raw_curl
+        cfg.curl_impersonate_target = str(cfg.curl_impersonate_target or DEFAULT_IMPERSONATE_TARGET).strip() or DEFAULT_IMPERSONATE_TARGET
+        cfg.curl_impersonate_targets = [
+            str(t).strip() for t in (cfg.curl_impersonate_targets or []) if str(t).strip()
+        ]
+        cfg.double_layer_script = str(cfg.double_layer_script or "").strip()
         cfg.monitor_interval_s = max(15.0, float(cfg.monitor_interval_s or 300.0))
         cfg.nine_router_combo = (cfg.nine_router_combo or "iii").strip() or "iii"
         cfg.nine_router_prefix = (cfg.nine_router_prefix or "iii").strip().rstrip("/") or "iii"
@@ -532,17 +656,26 @@ class IiiConfig:
             "profile": self.profile,
             "work": self.work,
             "exits": list(self.exits),
+            "exit_policy": self.exit_policy,
+            "exit_weights": dict(self.exit_weights),
             "include_warp": self.include_warp,
             "rotate_on_limit": self.rotate_on_limit,
             "rotate_script": self.rotate_script,
             "rotate_timeout_s": self.rotate_timeout_s,
             "rotate_min_interval_s": self.rotate_min_interval_s,
             "rotate_max_per_request": self.rotate_max_per_request,
+            "rotate_headers": self.rotate_headers,
+            "curl_impersonate": self.curl_impersonate,
+            "curl_impersonate_target": self.curl_impersonate_target,
+            "curl_impersonate_targets": list(self.curl_impersonate_targets),
+            "double_layer_script": self.double_layer_script,
             "timeout_s": self.timeout_s,
             "max_parallel": self.max_parallel,
             "direct_first": self.direct_first,
             "direct_cooldown_s": self.direct_cooldown_s,
             "exit_cooldown_s": self.exit_cooldown_s,
+            "limit_retry_window_s": self.limit_retry_window_s,
+            "limit_retry_interval_s": self.limit_retry_interval_s,
             "max_queue": self.max_queue,
             "queue_timeout_s": self.queue_timeout_s,
             "limit_cooldown_s": self.limit_cooldown_s,
@@ -1743,14 +1876,189 @@ def _close_connection(conn: Any) -> None:
         pass
 
 
-def _direct_headers(cfg: IiiConfig, stream: bool) -> dict[str, str]:
-    return {
+def _sanitize_upstream_headers(headers: dict[str, str]) -> dict[str, str]:
+    """Drop forwarding/proxy headers before a request leaves gretong."""
+    clean: dict[str, str] = {}
+    for key, value in (headers or {}).items():
+        name = str(key or "").strip()
+        if not name or name.lower() in _STRIPPED_UPSTREAM_HEADERS:
+            continue
+        clean[name] = str(value)
+    return clean
+
+
+def _direct_headers(
+    cfg: IiiConfig, stream: bool, identity: int = 0, *, for_curl: bool = False,
+) -> dict[str, str]:
+    """Headers for one upstream attempt with rotating browser-like identity.
+
+    The direct bridge never forwards caller headers, so forwarding headers
+    cannot leak by construction; ``_sanitize_upstream_headers`` is a final
+    guard for anything added here or by future transports.
+    """
+    headers = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream" if stream else "application/json",
         "Authorization": "Bearer public",
-        "User-Agent": (cfg.direct_user_agent or DIRECT_USER_AGENT),
         "x-opencode-client": "cli",
     }
+    if for_curl:
+        # curl-impersonate supplies a complete browser header set (including
+        # its own User-Agent) for the chosen profile.  Only override the UA
+        # when the operator explicitly configured one.
+        if cfg.direct_user_agent:
+            headers["User-Agent"] = cfg.direct_user_agent
+    else:
+        headers["User-Agent"] = cfg.direct_user_agent or DIRECT_USER_AGENT
+    if getattr(cfg, "rotate_headers", True) and not for_curl:
+        headers.update(_HEADER_IDENTITIES[identity % len(_HEADER_IDENTITIES)])
+    return _sanitize_upstream_headers(headers)
+
+
+# ------------------------------------------- optional curl-impersonate
+def curl_impersonate_path(cfg: IiiConfig) -> Path | None:
+    """Resolve the optional curl-impersonate binary (``""``/off by default)."""
+    raw = str(getattr(cfg, "curl_impersonate", "") or "").strip()
+    if not raw:
+        return None
+    if raw.lower() in ("auto", "1", "true", "on", "yes", "bundled"):
+        candidates: list[Path] = []
+        envp = os.environ.get("CURL_IMPERSONATE", "").strip()
+        if envp:
+            candidates.append(Path(envp).expanduser())
+        for name in ("curl-impersonate", "curl-impersonate.exe"):
+            found = shutil.which(name)
+            if found:
+                candidates.append(Path(found))
+        if sys.platform.startswith("win"):
+            local = os.environ.get("LOCALAPPDATA", "").strip()
+            if local:
+                deps = Path(local) / "Programs" / "ai.opencode.desktop" / "deps" / "impersonate"
+                candidates.extend([
+                    deps / "curl-impersonate.exe",
+                ])
+            candidates.extend([
+                Path(r"C:\opencode\curl-impersonate.exe"),
+                home_dir() / "curl-impersonate.exe",
+            ])
+        else:
+            candidates.extend([
+                home_dir() / "curl-impersonate",
+                Path("/usr/local/bin/curl-impersonate"),
+            ])
+        for cand in candidates:
+            try:
+                if cand.is_file():
+                    return cand
+            except OSError:
+                continue
+        return None
+    candidate = Path(raw).expanduser()
+    try:
+        if candidate.is_file():
+            return candidate
+    except OSError:
+        pass
+    found = shutil.which(raw)
+    return Path(found) if found else None
+
+
+def _curl_target(cfg: IiiConfig, identity: int) -> str:
+    targets = [str(t).strip() for t in (cfg.curl_impersonate_targets or []) if str(t).strip()]
+    if not targets:
+        targets = [str(cfg.curl_impersonate_target or DEFAULT_IMPERSONATE_TARGET).strip() or DEFAULT_IMPERSONATE_TARGET]
+    if getattr(cfg, "rotate_headers", True) and len(targets) > 1:
+        return targets[identity % len(targets)]
+    return targets[0]
+
+
+def _curl_proxy_args(proxy: str | None) -> list[str]:
+    if not proxy:
+        return ["--noproxy", "*"]
+    kind, host, port, user, password = _proxy_parts(proxy)
+    scheme = {"http": "http", "socks5": "socks5h", "socks4": "socks4a"}.get(kind, kind)
+    auth = ""
+    if user or password:
+        auth = f"{quote(user, safe='')}:{quote(password, safe='')}@"
+    host_text = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    return ["--proxy", f"{scheme}://{auth}{host_text}:{port}"]
+
+
+def _curl_argv(
+    cfg: IiiConfig, exe: Path, proxy: str | None, stream: bool, identity: int,
+) -> list[str]:
+    if exe.suffix.lower() == ".py":
+        argv = [sys.executable, str(exe)]
+    else:
+        argv = [str(exe)]
+    timeout = max(1, int(cfg.timeout_s or 300))
+    argv += [
+        "--impersonate", _curl_target(cfg, identity),
+        "-sS", "--compressed", "--suppress-connect-headers",
+        "-D", "-", "-X", "POST", direct_chat_url(cfg),
+        "-m", str(timeout), "--connect-timeout", str(min(15, timeout)),
+    ]
+    if stream:
+        argv.append("-N")
+    argv += ["-H", "Expect:"]
+    for key, value in _direct_headers(cfg, stream, identity, for_curl=True).items():
+        argv += ["-H", f"{key}: {value}"]
+    argv += ["--data-binary", "@-", *_curl_proxy_args(proxy)]
+    return argv
+
+
+def _split_curl_headers(raw: bytes) -> tuple[int, Any, bytes]:
+    """Split curl ``-D -`` output into ``(status, headers, body)``."""
+    data = bytes(raw or b"")
+    while True:
+        crlf = data.find(b"\r\n\r\n")
+        lf = data.find(b"\n\n")
+        if crlf < 0 and lf < 0:
+            return 0, http.client.HTTPMessage(), data
+        if crlf >= 0 and (lf < 0 or crlf < lf):
+            head, body = data[:crlf], data[crlf + 4:]
+        else:
+            head, body = data[:lf], data[lf + 2:]
+        lines = head.replace(b"\r\n", b"\n").split(b"\n")
+        match = re.match(r"HTTP/\S+\s+(\d{3})", lines[0].decode("latin-1", "replace")) if lines else None
+        if not match:
+            return 0, http.client.HTTPMessage(), data
+        status = int(match.group(1))
+        if 100 <= status < 200:
+            data = body
+            continue
+        header_bytes = b"\n".join(lines[1:]) + b"\r\n\r\n"
+        headers = http.client.parse_headers(io.BytesIO(header_bytes))
+        return status, headers, body
+
+
+def _curl_error_text(returncode: int, stderr: bytes | str) -> str:
+    if isinstance(stderr, (bytes, bytearray)):
+        text = bytes(stderr).decode("utf-8", "replace").strip()
+    else:
+        text = str(stderr or "").strip()
+    return f"curl-impersonate: {text[:300] or f'exit code {returncode}'}"
+
+
+def _direct_post_json_curl(
+    cfg: IiiConfig, exe: Path, body_bytes: bytes, proxy: str | None, identity: int,
+) -> tuple[dict[str, Any] | None, str]:
+    argv = _curl_argv(cfg, exe, proxy, False, identity)
+    timeout = float(cfg.timeout_s or 300) + 5.0
+    try:
+        proc = subprocess.run(argv, input=body_bytes, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None, f"timeout after {cfg.timeout_s}s"
+    except Exception as err:
+        return None, f"{err.__class__.__name__}: {str(err)[:250]}"
+    status, headers, body = _split_curl_headers(proc.stdout)
+    if status <= 0:
+        return None, _encode_error_meta(_curl_error_text(proc.returncode, proc.stderr), kind="transport")
+    if status < 200 or status >= 300:
+        return None, _http_error_text(status, headers, body[:MAX_ERROR_BODY])
+    if proc.returncode != 0 and not body.strip():
+        return None, _encode_error_meta(_curl_error_text(proc.returncode, proc.stderr), kind="transport")
+    return _parse_direct_json_response(body, status)
 
 
 def _retry_after_header_seconds(headers: Any) -> float | None:
@@ -1862,11 +2170,16 @@ def _parse_direct_json_response(raw: bytes, status: int) -> tuple[dict[str, Any]
     return data, ""
 
 
-def _direct_post_json_sync(cfg: IiiConfig, body_bytes: bytes, proxy: str | None) -> tuple[dict[str, Any] | None, str]:
+def _direct_post_json_sync(
+    cfg: IiiConfig, body_bytes: bytes, proxy: str | None, identity: int = 0,
+) -> tuple[dict[str, Any] | None, str]:
+    exe = curl_impersonate_path(cfg)
+    if exe is not None:
+        return _direct_post_json_curl(cfg, exe, body_bytes, proxy, identity)
     conn: Any = None
     try:
         conn, target, extra_headers = _direct_connection(direct_chat_url(cfg), proxy, float(cfg.timeout_s))
-        headers = _direct_headers(cfg, stream=False)
+        headers = _direct_headers(cfg, stream=False, identity=identity)
         headers.update(extra_headers)
         conn.request("POST", target, body=body_bytes, headers=headers)
         resp = conn.getresponse()
@@ -1907,19 +2220,35 @@ def _is_client_error_text(text: str) -> bool:
     return status in ("400", "404", "413", "422")
 
 
+def _is_failover_error(error: str) -> bool:
+    """True when another exit should be tried (407/5xx/429/transport errors)."""
+    text = str(error or "")
+    if not text or _is_client_error_text(text):
+        return False
+    try:
+        status = int(_parse_error_meta(text).get("status") or 0)
+    except (TypeError, ValueError):
+        status = 0
+    return status == 0 or status in FAILOVER_STATUSES or status >= 500
+
+
 _ROTATE_TRANSPORT_ERRORS = (
     "socks5 connect failed", "socks4 connect failed",
-    "connection refused", "connection reset", "connection aborted",
-    "host unreachable", "network unreachable", "network is unreachable",
+    "connection refused", "connection reset", "connection was reset", "connection aborted",
+    "connection timed out", "host unreachable", "network unreachable", "network is unreachable",
     "no connection could be made", "connected party did not properly respond",
     "remote end closed connection", "proxy closed the connection",
+    "proxy connect aborted", "could not connect", "failed to connect", "couldn't connect",
+    "recv failure", "send failure", "empty reply from server", "unexpected eof",
+    "timeout after", "timed out",
 )
+_CURL_TRANSPORT_RE = re.compile(r"curl(?:-impersonate)?:\s*\((?:5|6|7|16|18|26|28|35|52|55|56|92|97)\)")
 
 
 def _is_rotation_transport_error(error: str) -> bool:
-    """True when the error means the local exit route itself is unusable."""
+    """True when the error means the exit route itself is unusable."""
     low = str(error or "").lower()
-    return any(token in low for token in _ROTATE_TRANSPORT_ERRORS)
+    return any(token in low for token in _ROTATE_TRANSPORT_ERRORS) or bool(_CURL_TRANSPORT_RE.search(low))
 
 
 # ------------------------------------------------------ WARP route rotation
@@ -1967,13 +2296,17 @@ def _rotate_argv(script: Path, port: int) -> list[str]:
 class _DirectStreamSession:
     """One HTTPS attempt read on a worker thread, exposed as an asyncio queue."""
 
-    def __init__(self, cfg: IiiConfig, body_bytes: bytes, proxy: str | None) -> None:
+    def __init__(
+        self, cfg: IiiConfig, body_bytes: bytes, proxy: str | None, identity: int = 0,
+    ) -> None:
         self.cfg = cfg
         self.body_bytes = body_bytes
         self.proxy = proxy
+        self.identity = identity
         self.q: asyncio.Queue = asyncio.Queue()
         self.resp: Any = None
         self.conn: Any = None
+        self.proc: subprocess.Popen[bytes] | None = None
         self.closed = False
         self.task: asyncio.Task | None = None
         self.loop = asyncio.get_running_loop()
@@ -1987,14 +2320,126 @@ class _DirectStreamSession:
         except Exception:
             pass
 
+    @staticmethod
+    def _read_curl_headers(stream: Any) -> tuple[int, Any]:
+        """Read one final HTTP header block (skipping 1xx) from curl stdout."""
+        while True:
+            lines: list[bytes] = []
+            while True:
+                line = stream.readline()
+                if not line:
+                    return 0, http.client.HTTPMessage()
+                if line in (b"\r\n", b"\n"):
+                    if not lines:
+                        continue
+                    break
+                lines.append(line)
+            match = re.match(rb"HTTP/\S+\s+(\d{3})", lines[0])
+            if not match:
+                return 0, http.client.HTTPMessage()
+            status = int(match.group(1))
+            header_bytes = b"".join(lines[1:])
+            if not header_bytes.endswith(b"\n"):
+                header_bytes += b"\r\n"
+            header_bytes += b"\r\n"
+            headers = http.client.parse_headers(io.BytesIO(header_bytes))
+            if 100 <= status < 200:
+                continue
+            return status, headers
+
+    def _run_curl(self, exe: Path) -> None:
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            argv = _curl_argv(self.cfg, exe, self.proxy, True, self.identity)
+            proc = subprocess.Popen(
+                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            self.proc = proc
+            assert proc.stdin is not None and proc.stdout is not None
+            try:
+                proc.stdin.write(self.body_bytes)
+            finally:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+            status, headers = self._read_curl_headers(proc.stdout)
+            if status <= 0:
+                try:
+                    _, err = proc.communicate(timeout=5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        _, err = proc.communicate(timeout=5)
+                    except Exception:
+                        err = b""
+                if not self.closed:
+                    self._put("exc", _encode_error_meta(
+                        _curl_error_text(proc.returncode or 0, err or b""), kind="transport",
+                    ))
+                return
+            if status < 200 or status >= 300:
+                try:
+                    raw = proc.stdout.read(MAX_ERROR_BODY)
+                except Exception:
+                    raw = b""
+                self._put("http_error", _http_error_text(status, headers, raw))
+                return
+            self._put("open", status)
+            while not self.closed:
+                raw = proc.stdout.readline()
+                if not raw:
+                    break
+                self._put("line", raw)
+            if not self.closed:
+                try:
+                    err = proc.stderr.read() if proc.stderr is not None else b""
+                    returncode = proc.wait(timeout=5)
+                except Exception:
+                    returncode, err = 0, b""
+                if returncode != 0:
+                    self._put("exc", _encode_error_meta(
+                        _curl_error_text(returncode, err), kind="transport",
+                    ))
+        except Exception as err:
+            if not self.closed:
+                self._put("exc", f"{err.__class__.__name__}: {str(err)[:250]}")
+        finally:
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        proc.kill()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
+                for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                    try:
+                        if pipe is not None:
+                            pipe.close()
+                    except Exception:
+                        pass
+
     def _run(self) -> None:
+        exe = curl_impersonate_path(self.cfg)
+        if exe is not None:
+            try:
+                self._run_curl(exe)
+            finally:
+                self._put("end")
+            return
         resp = None
         conn = None
         try:
             conn, target, extra_headers = _direct_connection(
                 direct_chat_url(self.cfg), self.proxy, float(self.cfg.timeout_s),
             )
-            headers = _direct_headers(self.cfg, stream=True)
+            headers = _direct_headers(self.cfg, stream=True, identity=self.identity)
             headers.update(extra_headers)
             conn.request("POST", target, body=self.body_bytes, headers=headers)
             resp = conn.getresponse()
@@ -2028,6 +2473,13 @@ class _DirectStreamSession:
 
     async def aclose(self) -> None:
         self.closed = True
+        proc = self.proc
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+            except Exception:
+                pass
         resp = self.resp
         if resp is not None:
             try:
@@ -2221,22 +2673,35 @@ class IiiEngine:
         self._rotate_lock: asyncio.Lock | None = None
         self._last_rotate_at = 0.0
         self._route_rotated_at: dict[str, float] = {}
+        self._preferred_exit: str | None = None
+        self._last_exit: str | None = None
+        self._identity_seq = 0
+        self._rng = random.Random()
+        self._double_layer_lock: asyncio.Lock | None = None
+        self._last_double_layer_at = 0.0
         self.stats = {
             "requests": 0, "ok": 0, "failed": 0, "active": 0, "attempts": 0,
-            "rotations": 0, "rotation_failures": 0,
+            "rotations": 0, "rotation_failures": 0, "limit_retries": 0,
         }
 
     def _uses_direct(self, cfg: IiiConfig) -> bool:
         return cfg.transport != "cli" and not self._custom_attempt
+
+    def _next_identity(self) -> int:
+        with self._lock:
+            value = self._identity_seq
+            self._identity_seq += 1
+        return value
 
     async def _direct_attempt_json(
         self, cfg: IiiConfig, model_id: str, payload: dict[str, Any], proxy: str | None,
     ) -> tuple[dict[str, Any] | None, str]:
         body = _direct_body(payload, model_id, stream=False)
         data = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        identity = self._next_identity()
         try:
             return await asyncio.wait_for(
-                asyncio.to_thread(_direct_post_json_sync, cfg, data, proxy),
+                asyncio.to_thread(_direct_post_json_sync, cfg, data, proxy, identity),
                 timeout=float(cfg.timeout_s) + 5.0,
             )
         except asyncio.TimeoutError:
@@ -2337,6 +2802,39 @@ class IiiEngine:
                     pass
 
     # ------------------------------------------------------------ routing
+    def _order_exits_locked(self, cfg: IiiConfig, exits: list[str]) -> list[str]:
+        """Order healthy candidates according to the configured pool policy."""
+        if not exits:
+            return []
+        policy = str(getattr(cfg, "exit_policy", "rotate") or "rotate").strip().lower()
+        if policy == "sticky":
+            preferred = self._preferred_exit
+            if preferred in exits:
+                return [preferred] + [item for item in exits if item != preferred]
+            start = self._exit_cursor % len(exits)
+            self._exit_cursor = (start + 1) % len(exits)
+            return exits[start:] + exits[:start]
+        if policy == "random":
+            weights = {
+                normalize_exit(key): float(value)
+                for key, value in (getattr(cfg, "exit_weights", None) or {}).items()
+            }
+            pool = list(exits)
+            ordered: list[str] = []
+            while pool:
+                ws = [max(0.0001, weights.get(item, 1.0)) for item in pool]
+                pick = self._rng.choices(range(len(pool)), weights=ws, k=1)[0]
+                if not ordered and len(pool) > 1 and pool[pick] == self._last_exit:
+                    others = [idx for idx in range(len(pool)) if idx != pick]
+                    if others:
+                        pick = self._rng.choices(others, weights=[ws[idx] for idx in others], k=1)[0]
+                ordered.append(pool.pop(pick))
+            return ordered
+        # ``rotate`` (legacy default): round-robin, advancing once per plan.
+        start = self._exit_cursor % len(exits)
+        self._exit_cursor = (start + 1) % len(exits)
+        return exits[start:] + exits[:start]
+
     def route_plan(self, cfg: IiiConfig, skip: set[str] | None = None) -> list[str | None]:
         self._ensure_state(cfg)
         now = time.time()
@@ -2345,9 +2843,8 @@ class IiiEngine:
         with self._lock:
             exits = effective_exits(cfg)
             if exits:
-                start = self._exit_cursor % len(exits)
-                self._exit_cursor = (start + 1) % len(exits)
-                proxies = exits[start:] + exits[:start]
+                ordered = self._order_exits_locked(cfg, exits)
+                proxies = ordered
         order: list[str | None] = []
         if cfg.direct_first:
             order.append(None)
@@ -2410,6 +2907,8 @@ class IiiEngine:
     def _mark_failure(self, cfg: IiiConfig, proxy: str | None, reason: str, retry_after: float | None = None) -> None:
         self._ensure_state(cfg)
         key = _route_key(proxy)
+        if proxy is not None:
+            self._last_exit = proxy
         seconds = retry_after if retry_after is not None else (cfg.exit_cooldown_s if proxy else cfg.direct_cooldown_s)
         self._cooldowns[key] = time.time() + max(1.0, float(seconds))
         self._cooldown_reasons[key] = _strip_error_meta(reason)[:200]
@@ -2418,6 +2917,9 @@ class IiiEngine:
 
     def _mark_success(self, proxy: str | None, cfg: IiiConfig | None = None) -> None:
         key = _route_key(proxy)
+        if proxy is not None:
+            self._last_exit = proxy
+            self._preferred_exit = proxy
         had = key in self._cooldowns or key in self._cooldown_reasons or key in self._cooldown_limit
         self._cooldowns.pop(key, None)
         self._cooldown_reasons.pop(key, None)
@@ -2510,28 +3012,152 @@ class IiiEngine:
             self._probe_cache[_route_key(route)] = (time.time() + 10.0, True)
             return route
 
+    async def _try_double_layer(self, cfg: IiiConfig) -> bool:
+        """Run the optional external double-layer helper when the pool is dry.
+
+        Bundled ``wireproxy``/``usque`` cannot dial through an upstream proxy,
+        so true WARP-over-Psiphon chaining is delegated to an operator script
+        that (re)creates chained exits in ``exit_file``.  This hook never
+        claims double-layer works unless that script succeeds.
+        """
+        raw = str(getattr(cfg, "double_layer_script", "") or "").strip()
+        if not raw:
+            return False
+        path = Path(raw).expanduser()
+        if not path.is_absolute() and not path.exists():
+            candidate = home_dir() / path
+            if candidate.exists():
+                path = candidate
+        if not path.exists():
+            return False
+        if self._double_layer_lock is None:
+            self._double_layer_lock = asyncio.Lock()
+        async with self._double_layer_lock:
+            now = time.time()
+            min_interval = max(0.0, float(cfg.rotate_min_interval_s or 0.0))
+            if min_interval > 0 and now - self._last_double_layer_at < min_interval:
+                return False
+            self._last_double_layer_at = now
+            suffix = path.suffix.lower()
+            if suffix == ".ps1":
+                argv = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(path)]
+            elif suffix == ".py":
+                argv = [sys.executable, str(path)]
+            else:
+                argv = [str(path)]
+            proc: asyncio.subprocess.Process | None = None
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *argv,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(
+                    proc.wait(), timeout=max(5.0, float(cfg.rotate_timeout_s or 90.0)),
+                )
+                return proc.returncode == 0
+            except Exception:
+                if proc is not None and proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=5.0)
+                    except Exception:
+                        pass
+                return False
+
     async def _plan_for_request(self, cfg: IiiConfig) -> list[str | None]:
-        """Usable route plan; rotate one cooling route if everything is parked."""
+        """Usable route plan; rotate a cooling route or call the chain helper."""
         plan = await self._usable_plan(cfg)
-        if plan or not self._uses_direct(cfg) or not cfg.rotate_on_limit:
+        if not self._uses_direct(cfg):
             return plan
+        has_proxy = any(proxy is not None for proxy in plan)
         now = time.time()
-        candidates: list[tuple[int, float, str]] = []
-        for proxy in effective_exits(cfg):
-            if proxy is None or self._rotation_target(cfg, proxy) is None:
-                continue
-            key = _route_key(proxy)
-            cooling = self._cooldowns.get(key, 0.0) > now
-            last_tried = self._route_rotated_at.get(key, 0.0)
-            # Cooling routes first, and among them the least recently tried
-            # slot, so one failing rotation does not starve the other slots.
-            candidates.append((0 if cooling else 1, last_tried, proxy))
-        candidates.sort(key=lambda item: (item[0], item[1]))
-        for _priority, _last_tried, proxy in candidates:
-            rotated = await self._maybe_rotate(cfg, proxy)
-            if rotated:
-                return [rotated]
+        if cfg.rotate_on_limit and not plan:
+            candidates: list[tuple[int, float, str]] = []
+            for proxy in effective_exits(cfg):
+                if proxy is None or self._rotation_target(cfg, proxy) is None:
+                    continue
+                key = _route_key(proxy)
+                cooling = self._cooldowns.get(key, 0.0) > now
+                last_tried = self._route_rotated_at.get(key, 0.0)
+                # Cooling routes first, and among them the least recently tried
+                # slot, so one failing rotation does not starve the other slots.
+                candidates.append((0 if cooling else 1, last_tried, proxy))
+            candidates.sort(key=lambda item: (item[0], item[1]))
+            for _priority, _last_tried, proxy in candidates:
+                rotated = await self._maybe_rotate(cfg, proxy)
+                if rotated:
+                    return [rotated]
+        # An optional double-layer helper is only consulted when no proxy exit
+        # is usable.  If direct is preferred first, leave the direct-only plan
+        # alone until direct has actually failed/cooled.
+        if (
+            not has_proxy
+            and str(getattr(cfg, "double_layer_script", "") or "").strip()
+            and (not plan or not cfg.direct_first)
+        ):
+            before = set(effective_exits(cfg))
+            if await self._try_double_layer(cfg):
+                after = set(effective_exits(cfg))
+                for route in after - before:
+                    self._cooldowns.pop(route, None)
+                    self._cooldown_reasons.pop(route, None)
+                    self._cooldown_limit.pop(route, None)
+                replanned = await self._usable_plan(cfg)
+                if replanned:
+                    return replanned
         return plan
+
+    def _earliest_cooldown_remaining(self) -> float | None:
+        now = time.time()
+        remaining = [until - now for until in self._cooldowns.values() if until > now]
+        return min(remaining) if remaining else None
+
+    def _has_limit_retry_opportunity(self, cfg: IiiConfig, deadline: float) -> bool:
+        """Could a fresh exit or an expiring cooldown yield a route in time?"""
+        now = time.time()
+        window_end = now + max(0.0, deadline - time.monotonic())
+        for until in self._cooldowns.values():
+            if now < until <= window_end:
+                return True
+        if cfg.rotate_on_limit and self._uses_direct(cfg):
+            min_interval = max(0.0, float(cfg.rotate_min_interval_s or 0.0))
+            global_ready = self._last_rotate_at + min_interval if min_interval > 0 else 0.0
+            for proxy in effective_exits(cfg):
+                if proxy is None or self._rotation_target(cfg, proxy) is None:
+                    continue
+                key = _route_key(proxy)
+                ready = max(global_ready, self._route_rotated_at.get(key, 0.0) + min_interval)
+                if ready <= window_end:
+                    return True
+        if str(getattr(cfg, "double_layer_script", "") or "").strip():
+            min_interval = max(0.0, float(cfg.rotate_min_interval_s or 0.0))
+            if self._last_double_layer_at + min_interval <= window_end:
+                return True
+        return False
+
+    async def _next_limit_retry_plan(self, cfg: IiiConfig, deadline: float) -> list[str | None]:
+        """Wait inside the bounded retry window until a fresh route is ready."""
+        interval = max(0.05, float(cfg.limit_retry_interval_s or 15.0))
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.01:
+                return []
+            if not self._has_limit_retry_opportunity(cfg, deadline):
+                return []
+            delay = min(interval, remaining)
+            earliest = self._earliest_cooldown_remaining()
+            if earliest is not None and earliest > 0:
+                delay = min(delay, max(0.02, earliest))
+            await asyncio.sleep(max(0.01, delay))
+            self.stats["limit_retries"] += 1
+            plan = await self._plan_for_request(cfg)
+            if plan:
+                return plan
 
     def _cooling_error(self, cfg: IiiConfig) -> IiiError:
         now = time.time()
@@ -2669,41 +3295,57 @@ class IiiEngine:
             raise
         self.stats["active"] += 1
         try:
-            queue: list[str | None] = list(plan)
-            rotations_left = max(0, int(cfg.rotate_max_per_request if cfg.rotate_max_per_request is not None else 2))
-            index = 0
-            while index < len(queue):
-                proxy = queue[index]
-                index += 1
-                self.stats["attempts"] += 1
-                data, error = await self._direct_attempt_json(cfg, model_id, payload, proxy)
-                if data is not None:
-                    self._mark_success(proxy, cfg)
-                    self.stats["ok"] += 1
-                    data = dict(data)
-                    data["model"] = public_model
-                    if "id" not in data:
-                        data["id"] = "chatcmpl-" + uuid.uuid4().hex[:24]
-                    if "object" not in data:
-                        data["object"] = "chat.completion"
-                    return IiiCompletion(stream=False, data=data, model=public_model)
-                if _is_client_error_text(error):
-                    client_error = error
+            window = max(0.0, float(cfg.limit_retry_window_s or 0.0))
+            deadline = time.monotonic() + window
+            current_plan: list[str | None] = list(plan)
+            while current_plan:
+                round_errors: list[str] = []
+                queue: list[str | None] = list(current_plan)
+                rotations_left = max(0, int(cfg.rotate_max_per_request if cfg.rotate_max_per_request is not None else 2))
+                index = 0
+                while index < len(queue):
+                    proxy = queue[index]
+                    index += 1
+                    self.stats["attempts"] += 1
+                    data, error = await self._direct_attempt_json(cfg, model_id, payload, proxy)
+                    if data is not None:
+                        self._mark_success(proxy, cfg)
+                        self.stats["ok"] += 1
+                        data = dict(data)
+                        data["model"] = public_model
+                        if "id" not in data:
+                            data["id"] = "chatcmpl-" + uuid.uuid4().hex[:24]
+                        if "object" not in data:
+                            data["object"] = "chat.completion"
+                        return IiiCompletion(stream=False, data=data, model=public_model)
+                    if _is_client_error_text(error):
+                        client_error = error
+                        errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error)}")
+                        break
+                    retry_after = _limit_wait(error, cfg.limit_cooldown_s)
+                    self._mark_failure(cfg, proxy, error, retry_after=retry_after)
                     errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error)}")
+                    round_errors.append(error)
+                    if (
+                        proxy is not None and rotations_left > 0
+                        and (retry_after is not None or _is_rotation_transport_error(error))
+                        and self._rotation_target(cfg, proxy) is not None
+                    ):
+                        rotations_left -= 1
+                        rotated = await self._maybe_rotate(cfg, proxy)
+                        if rotated:
+                            # Fresh egress or a new local WARP port: retry now.
+                            queue.insert(index, rotated)
+                if client_error:
                     break
-                retry_after = _limit_wait(error, cfg.limit_cooldown_s)
-                self._mark_failure(cfg, proxy, error, retry_after=retry_after)
-                errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error)}")
-                if (
-                    proxy is not None and rotations_left > 0
-                    and (retry_after is not None or _is_rotation_transport_error(error))
-                    and self._rotation_target(cfg, proxy) is not None
-                ):
-                    rotations_left -= 1
-                    rotated = await self._maybe_rotate(cfg, proxy)
-                    if rotated:
-                        # Fresh egress or a new local WARP port: retry now.
-                        queue.insert(index, rotated)
+                if not round_errors or not all(_is_limit_error_text(err) for err in round_errors):
+                    break
+                if window <= 0 or time.monotonic() >= deadline:
+                    break
+                next_plan = await self._next_limit_retry_plan(cfg, deadline)
+                if not next_plan:
+                    break
+                current_plan = list(next_plan)
         finally:
             self.stats["active"] -= 1
             sem.release()
@@ -2781,109 +3423,125 @@ class IiiEngine:
             raise
         handed_off = False
         try:
-            queue: list[str | None] = list(plan)
-            rotations_left = max(0, int(cfg.rotate_max_per_request if cfg.rotate_max_per_request is not None else 2))
-            index = 0
-            while index < len(queue):
-                proxy = queue[index]
-                index += 1
-                self.stats["attempts"] += 1
-                body = _direct_body(payload, model_id, stream=True)
-                body_bytes = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-                session = _DirectStreamSession(cfg, body_bytes, proxy)
-                gen: AsyncIterator[tuple[str, Any]] | None = None
-                first_chunk: dict[str, Any] | None = None
-                error = ""
-                try:
-                    session.start()
-                    gen = self._direct_stream_events(cfg, session, public_model)
-                    async for kind, value in gen:
-                        if kind == "chunk":
-                            first_chunk = value
-                            break
-                        if kind == "error":
-                            error = str(value)
-                            break
-                        if kind == "done":
-                            error = error or "empty answer"
-                            break
-                except Exception as exc:
-                    error = error or f"{exc.__class__.__name__}: {exc}"
-                except BaseException:
-                    if gen is not None:
-                        try:
-                            await gen.aclose()
-                        except Exception:
-                            pass
-                    await session.aclose()
-                    raise
-                if first_chunk is None:
-                    if gen is not None:
-                        try:
-                            await gen.aclose()
-                        except Exception:
-                            pass
-                    await session.aclose()
-                    if _is_client_error_text(error):
-                        client_error = error
-                        errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error)}")
-                        break
-                    retry_after = _limit_wait(error, cfg.limit_cooldown_s)
-                    self._mark_failure(
-                        cfg, proxy, error or "empty answer", retry_after=retry_after,
-                    )
-                    errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error or 'empty answer')}")
-                    if (
-                        proxy is not None and rotations_left > 0
-                        and (retry_after is not None or _is_rotation_transport_error(error))
-                        and self._rotation_target(cfg, proxy) is not None
-                    ):
-                        rotations_left -= 1
-                        rotated = await self._maybe_rotate(cfg, proxy)
-                        if rotated:
-                            queue.insert(index, rotated)
-                    continue
-                # First upstream chunk arrived: commit to this route and stream.
-                self._mark_success(proxy, cfg)
-                self.stats["ok"] += 1
-                self.stats["active"] += 1
-                assert gen is not None
-                chunk0 = first_chunk
-                stream_gen = gen
-                stream_session = session
-
-                async def sse() -> AsyncIterator[bytes]:
+            window = max(0.0, float(cfg.limit_retry_window_s or 0.0))
+            deadline = time.monotonic() + window
+            current_plan: list[str | None] = list(plan)
+            while current_plan:
+                round_errors: list[str] = []
+                queue: list[str | None] = list(current_plan)
+                rotations_left = max(0, int(cfg.rotate_max_per_request if cfg.rotate_max_per_request is not None else 2))
+                index = 0
+                while index < len(queue):
+                    proxy = queue[index]
+                    index += 1
+                    self.stats["attempts"] += 1
+                    body = _direct_body(payload, model_id, stream=True)
+                    body_bytes = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                    session = _DirectStreamSession(cfg, body_bytes, proxy, self._next_identity())
+                    gen: AsyncIterator[tuple[str, Any]] | None = None
+                    first_chunk: dict[str, Any] | None = None
+                    error = ""
                     try:
-                        yield _sse_json(chunk0)
-                        stream_error = ""
-                        async for kind, value in stream_gen:
-                            if kind == "chunk" and isinstance(value, dict):
-                                yield _sse_json(value)
-                            elif kind == "error":
-                                stream_error = str(value)
-                            elif kind == "done":
+                        session.start()
+                        gen = self._direct_stream_events(cfg, session, public_model)
+                        async for kind, value in gen:
+                            if kind == "chunk":
+                                first_chunk = value
                                 break
-                        if stream_error:
-                            yield _sse_json({
-                                "error": {
-                                    "type": "upstream_unavailable",
-                                    "code": "III_STREAM_FAILED",
-                                    "message": stream_error,
-                                }
-                            })
-                        else:
-                            yield b"data: [DONE]\n\n"
-                    finally:
-                        try:
-                            await stream_gen.aclose()
-                        except Exception:
-                            pass
-                        await stream_session.aclose()
-                        self.stats["active"] -= 1
-                        sem.release()
+                            if kind == "error":
+                                error = str(value)
+                                break
+                            if kind == "done":
+                                error = error or "empty answer"
+                                break
+                    except Exception as exc:
+                        error = error or f"{exc.__class__.__name__}: {exc}"
+                    except BaseException:
+                        if gen is not None:
+                            try:
+                                await gen.aclose()
+                            except Exception:
+                                pass
+                        await session.aclose()
+                        raise
+                    if first_chunk is None:
+                        if gen is not None:
+                            try:
+                                await gen.aclose()
+                            except Exception:
+                                pass
+                        await session.aclose()
+                        if _is_client_error_text(error):
+                            client_error = error
+                            errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error)}")
+                            break
+                        retry_after = _limit_wait(error, cfg.limit_cooldown_s)
+                        self._mark_failure(
+                            cfg, proxy, error or "empty answer", retry_after=retry_after,
+                        )
+                        errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error or 'empty answer')}")
+                        round_errors.append(error or "empty answer")
+                        if (
+                            proxy is not None and rotations_left > 0
+                            and (retry_after is not None or _is_rotation_transport_error(error))
+                            and self._rotation_target(cfg, proxy) is not None
+                        ):
+                            rotations_left -= 1
+                            rotated = await self._maybe_rotate(cfg, proxy)
+                            if rotated:
+                                queue.insert(index, rotated)
+                        continue
+                    # First upstream chunk arrived: commit to this route and stream.
+                    self._mark_success(proxy, cfg)
+                    self.stats["ok"] += 1
+                    self.stats["active"] += 1
+                    assert gen is not None
+                    chunk0 = first_chunk
+                    stream_gen = gen
+                    stream_session = session
 
-                handed_off = True
-                return IiiCompletion(stream=True, chunks=sse(), model=public_model)
+                    async def sse() -> AsyncIterator[bytes]:
+                        try:
+                            yield _sse_json(chunk0)
+                            stream_error = ""
+                            async for kind, value in stream_gen:
+                                if kind == "chunk" and isinstance(value, dict):
+                                    yield _sse_json(value)
+                                elif kind == "error":
+                                    stream_error = str(value)
+                                elif kind == "done":
+                                    break
+                            if stream_error:
+                                yield _sse_json({
+                                    "error": {
+                                        "type": "upstream_unavailable",
+                                        "code": "III_STREAM_FAILED",
+                                        "message": stream_error,
+                                    }
+                                })
+                            else:
+                                yield b"data: [DONE]\n\n"
+                        finally:
+                            try:
+                                await stream_gen.aclose()
+                            except Exception:
+                                pass
+                            await stream_session.aclose()
+                            self.stats["active"] -= 1
+                            sem.release()
+
+                    handed_off = True
+                    return IiiCompletion(stream=True, chunks=sse(), model=public_model)
+                if client_error:
+                    break
+                if not round_errors or not all(_is_limit_error_text(err) for err in round_errors):
+                    break
+                if window <= 0 or time.monotonic() >= deadline:
+                    break
+                next_plan = await self._next_limit_retry_plan(cfg, deadline)
+                if not next_plan:
+                    break
+                current_plan = list(next_plan)
         except BaseException:
             if not handed_off:
                 sem.release()
@@ -3059,10 +3717,29 @@ class IiiEngine:
         cooldowns = self.cooldowns()
         catalog_info = self.catalog.describe()
         script = direct_rotate_script(cfg)
+        curl_path = curl_impersonate_path(cfg)
         return {
             "enabled": cfg.effective_enabled,
             "transport": "cli" if not self._uses_direct(cfg) else "direct",
             "chat_url": direct_chat_url(cfg),
+            "exit_pool": {
+                "policy": cfg.exit_policy,
+                "weights": dict(cfg.exit_weights),
+                "preferred": self._preferred_exit or "",
+                "last_exit": self._last_exit or "",
+            },
+            "identity": {
+                "rotate_headers": bool(cfg.rotate_headers),
+                "user_agent": cfg.direct_user_agent or DIRECT_USER_AGENT,
+                "curl_impersonate": str(curl_path) if curl_path is not None else "",
+                "curl_impersonate_target": _curl_target(cfg, 0) if curl_path is not None else "",
+                "curl_impersonate_targets": list(cfg.curl_impersonate_targets),
+            },
+            "limit_retry": {
+                "window_s": cfg.limit_retry_window_s,
+                "interval_s": cfg.limit_retry_interval_s,
+            },
+            "double_layer_script": cfg.double_layer_script,
             "rotation": {
                 "enabled": bool(cfg.rotate_on_limit),
                 "script": str(script) if script is not None else "",

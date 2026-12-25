@@ -33,15 +33,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import http.client
+import ipaddress
 import json
 import os
 import re
 import shutil
+import socket
+import ssl
 import sys
 import tempfile
 import threading
 import time
-import urllib.error
 import urllib.request
 import uuid
 from email.utils import parsedate_to_datetime
@@ -51,7 +54,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable
 from urllib.parse import unquote, urlsplit
 
 from . import __version__
-from .paths import ensure_home, home_dir, store_dir
+from .paths import ensure_home, home_dir, store_dir, warp_dir
 
 USER_AGENT = f"gretong/{__version__}"
 
@@ -193,8 +196,47 @@ def _split_exits(value: Any) -> list[str]:
     return out
 
 
+_BIND_RE = re.compile(r"^\s*BindAddress\s*=\s*(\S+)\s*$", re.IGNORECASE)
+
+
+def warp_exit_urls() -> list[str]:
+    """Discover local WARP wireproxy SOCKS5 exits from ``warp/*.conf``.
+
+    Only direct transport can use SOCKS5 exits; ``effective_exits`` filters
+    these out for the legacy CLI lane, which rejects SOCKS proxies.
+    """
+    out: list[str] = []
+    wdir = warp_dir()
+    if not wdir.is_dir():
+        return out
+    for conf in sorted(wdir.glob("*.conf")):
+        try:
+            text = conf.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        in_socks = False
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                in_socks = stripped.lower() in ("[socks5]", "[socks]")
+                continue
+            if not in_socks:
+                continue
+            match = _BIND_RE.match(line)
+            if not match:
+                continue
+            hostport = match.group(1)
+            if hostport.startswith("0.0.0.0:"):
+                hostport = "127.0.0.1:" + hostport.rsplit(":", 1)[1]
+            url = normalize_exit(f"socks5://{hostport}")
+            if url and url not in out:
+                out.append(url)
+            break
+    return out
+
+
 def effective_exits(cfg: "IiiConfig") -> list[str]:
-    """Configured exits merged with an optional line-per-proxy ``exit_file``."""
+    """Configured exits merged with ``exit_file`` and auto-discovered WARP."""
     out: list[str] = []
     for item in cfg.exits:
         normalized = normalize_exit(item)
@@ -214,6 +256,11 @@ def effective_exits(cfg: "IiiConfig") -> list[str]:
                 normalized = normalize_exit(part)
                 if normalized and normalized not in out:
                     out.append(normalized)
+    # WARP SOCKS5 slots are direct-transport-only (the CLI rejects SOCKS).
+    if getattr(cfg, "include_warp", True) and getattr(cfg, "transport", "direct") != "cli":
+        for url in warp_exit_urls():
+            if url not in out:
+                out.append(url)
     return out
 
 
@@ -237,6 +284,14 @@ class IiiConfig:
     profile: str = ""
     work: str = ""
     exits: list[str] = field(default_factory=lambda: list(DEFAULT_EXITS))
+    # Auto-discover local WARP wireproxy SOCKS5 slots (warp/*.conf) for the
+    # direct transport; they are appended to ``exits`` and rotated on 429.
+    include_warp: bool = True
+    rotate_on_limit: bool = True
+    rotate_script: str = ""
+    rotate_timeout_s: float = 90.0
+    rotate_min_interval_s: float = 20.0
+    rotate_max_per_request: int = 2
     timeout_s: int = 300
     max_parallel: int = 4
     direct_first: bool = True
@@ -309,18 +364,24 @@ class IiiConfig:
             ("exit_cooldown_s", float), ("models_ttl_s", float), ("cli_probe_timeout_s", float),
             ("monitor_interval_s", float), ("max_queue", int), ("queue_timeout_s", float),
             ("limit_cooldown_s", float), ("fallback_timeout_s", float),
+            ("rotate_timeout_s", float), ("rotate_min_interval_s", float),
+            ("rotate_max_per_request", int),
         ):
             if raw.get(key) is not None:
                 try:
                     setattr(cfg, key, caster(raw[key]))
                 except (TypeError, ValueError):
                     pass
-        for key in ("direct_first", "verify_cli_models", "strict_models", "sync_nine_router", "persist_state", "fallback_first"):
+        for key in (
+            "direct_first", "verify_cli_models", "strict_models", "sync_nine_router",
+            "persist_state", "fallback_first", "include_warp", "rotate_on_limit",
+        ):
             if key in raw:
                 setattr(cfg, key, bool(raw[key]))
         for key in (
             "models_url", "default_model", "relay_token", "nine_router_db",
             "exit_file", "fallback_base_url", "fallback_model", "fallback_token",
+            "rotate_script",
         ):
             if key in raw and raw.get(key) is not None:
                 setattr(cfg, key, str(raw[key]))
@@ -367,6 +428,9 @@ class IiiConfig:
             ("III_QUEUE_TIMEOUT", "queue_timeout_s", float),
             ("III_LIMIT_COOLDOWN", "limit_cooldown_s", float),
             ("III_FALLBACK_TIMEOUT", "fallback_timeout_s", float),
+            ("III_ROTATE_TIMEOUT", "rotate_timeout_s", float),
+            ("III_ROTATE_MIN_INTERVAL", "rotate_min_interval_s", float),
+            ("III_ROTATE_MAX_PER_REQUEST", "rotate_max_per_request", int),
         ):
             if os.environ.get(env_name):
                 try:
@@ -378,6 +442,7 @@ class IiiConfig:
             ("III_FALLBACK_URL", "fallback_base_url"),
             ("III_FALLBACK_MODEL", "fallback_model"),
             ("III_FALLBACK_TOKEN", "fallback_token"),
+            ("III_ROTATE_SCRIPT", "rotate_script"),
         ):
             if os.environ.get(env_name):
                 setattr(cfg, key, os.environ[env_name])
@@ -390,6 +455,8 @@ class IiiConfig:
             ("strict_models", "III_STRICT_MODELS"),
             ("sync_nine_router", "III_SYNC_NINE_ROUTER"),
             ("fallback_first", "III_FALLBACK_FIRST"),
+            ("include_warp", "III_INCLUDE_WARP"),
+            ("rotate_on_limit", "III_ROTATE_ON_LIMIT"),
         ):
             parsed = _bool_env(env_name)
             if parsed is not None:
@@ -427,6 +494,9 @@ class IiiConfig:
         cfg.queue_timeout_s = max(0.1, float(cfg.queue_timeout_s or 20.0))
         cfg.limit_cooldown_s = max(1.0, float(cfg.limit_cooldown_s or 300.0))
         cfg.fallback_timeout_s = max(5.0, float(cfg.fallback_timeout_s or 120.0))
+        cfg.rotate_timeout_s = max(5.0, float(cfg.rotate_timeout_s or 90.0))
+        cfg.rotate_min_interval_s = max(0.0, float(cfg.rotate_min_interval_s if cfg.rotate_min_interval_s is not None else 20.0))
+        cfg.rotate_max_per_request = max(0, int(cfg.rotate_max_per_request if cfg.rotate_max_per_request is not None else 2))
         cfg.monitor_interval_s = max(15.0, float(cfg.monitor_interval_s or 300.0))
         cfg.nine_router_combo = (cfg.nine_router_combo or "iii").strip() or "iii"
         cfg.nine_router_prefix = (cfg.nine_router_prefix or "iii").strip().rstrip("/") or "iii"
@@ -454,6 +524,12 @@ class IiiConfig:
             "profile": self.profile,
             "work": self.work,
             "exits": list(self.exits),
+            "include_warp": self.include_warp,
+            "rotate_on_limit": self.rotate_on_limit,
+            "rotate_script": self.rotate_script,
+            "rotate_timeout_s": self.rotate_timeout_s,
+            "rotate_min_interval_s": self.rotate_min_interval_s,
+            "rotate_max_per_request": self.rotate_max_per_request,
             "timeout_s": self.timeout_s,
             "max_parallel": self.max_parallel,
             "direct_first": self.direct_first,
@@ -1403,12 +1479,259 @@ def direct_chat_url(cfg: IiiConfig) -> str:
     return DEFAULT_CHAT_URL
 
 
-def _direct_opener(proxy: str | None) -> urllib.request.OpenerDirector:
-    # ProxyHandler({}) explicitly disables ambient HTTP(S)_PROXY env vars for
-    # the direct route, so ``direct_first`` really means direct.
-    if proxy:
-        return urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_SSL_CONTEXT: ssl.SSLContext | None = None
+
+
+def _ssl_context() -> ssl.SSLContext:
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        _SSL_CONTEXT = ssl.create_default_context()
+    return _SSL_CONTEXT
+
+
+def _proxy_parts(proxy: str) -> tuple[str, str, int, str, str]:
+    """Parse ``http://``/``socks5://``/``socks4://`` proxy URLs."""
+    normalized = normalize_exit(proxy)
+    parts = urlsplit(normalized)
+    scheme = parts.scheme.lower()
+    if scheme in ("socks5h", "socks5", "socks"):
+        kind, default_port = "socks5", 1080
+    elif scheme in ("socks4a", "socks4"):
+        kind, default_port = "socks4", 1080
+    elif scheme == "http":
+        kind, default_port = "http", 8080
+    else:
+        raise ValueError(f"unsupported proxy scheme: {scheme or '?'}")
+    host = str(parts.hostname or "")
+    if not host:
+        raise ValueError("proxy URL has no host")
+    try:
+        port = int(parts.port or default_port)
+    except ValueError:
+        raise ValueError("proxy URL has an invalid port") from None
+    user = unquote(parts.username or "")
+    password = unquote(parts.password or "")
+    return kind, host, port, user, password
+
+
+def _recv_exact(sock: socket.socket, size: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = sock.recv(size - len(buf))
+        if not chunk:
+            raise OSError("proxy closed the connection during handshake")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+_SOCKS5_REPLY_ERRORS = {
+    1: "general SOCKS server failure",
+    2: "connection not allowed by ruleset",
+    3: "network unreachable",
+    4: "host unreachable",
+    5: "connection refused",
+    6: "TTL expired",
+    7: "command not supported",
+    8: "address type not supported",
+}
+
+
+def _socks5_handshake(sock: socket.socket, host: str, port: int, user: str, password: str) -> None:
+    with_auth = bool(user or password)
+    methods = b"\x00\x02" if with_auth else b"\x00"
+    sock.sendall(b"\x05" + bytes([len(methods)]) + methods)
+    reply = _recv_exact(sock, 2)
+    if reply[0] != 5:
+        raise OSError("invalid SOCKS5 greeting reply")
+    method = reply[1]
+    if method == 0xFF:
+        raise OSError("SOCKS5 proxy rejected all authentication methods")
+    if method == 2:
+        if not with_auth:
+            raise OSError("SOCKS5 proxy requested username/password authentication")
+        user_b = user.encode("utf-8")
+        pass_b = password.encode("utf-8")
+        if len(user_b) > 255 or len(pass_b) > 255:
+            raise OSError("SOCKS5 credentials are too long")
+        sock.sendall(b"\x01" + bytes([len(user_b)]) + user_b + bytes([len(pass_b)]) + pass_b)
+        auth_reply = _recv_exact(sock, 2)
+        if auth_reply[1] != 0:
+            raise OSError("SOCKS5 authentication failed")
+    elif method != 0:
+        raise OSError(f"SOCKS5 proxy selected unsupported auth method {method}")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        host_b = host.encode("idna")
+        if len(host_b) > 255:
+            raise OSError("target hostname is too long for SOCKS5") from None
+        address = b"\x03" + bytes([len(host_b)]) + host_b
+    else:
+        if ip.version == 4:
+            address = b"\x01" + ip.packed
+        else:
+            address = b"\x04" + ip.packed
+    sock.sendall(b"\x05\x01\x00" + address + int(port).to_bytes(2, "big"))
+    head = _recv_exact(sock, 4)
+    if head[0] != 5:
+        raise OSError("invalid SOCKS5 connect reply")
+    if head[1] != 0:
+        reason = _SOCKS5_REPLY_ERRORS.get(head[1], f"error {head[1]}")
+        raise OSError(f"SOCKS5 connect failed: {reason}")
+    atyp = head[3]
+    if atyp == 1:
+        _recv_exact(sock, 4)
+    elif atyp == 4:
+        _recv_exact(sock, 16)
+    elif atyp == 3:
+        length = _recv_exact(sock, 1)[0]
+        _recv_exact(sock, length)
+    else:
+        raise OSError(f"SOCKS5 reply has invalid address type {atyp}")
+    _recv_exact(sock, 2)
+
+
+def _socks4_handshake(sock: socket.socket, host: str, port: int, user: str) -> None:
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        if ip.version != 4:
+            raise OSError("SOCKS4 does not support IPv6 targets")
+        address = ip.packed
+        suffix = b""
+    else:
+        # SOCKS4a: 0.0.0.1 + hostname resolved by the proxy.
+        address = b"\x00\x00\x00\x01"
+        suffix = host.encode("idna") + b"\x00"
+    sock.sendall(b"\x04\x01" + int(port).to_bytes(2, "big") + address + user.encode("utf-8") + b"\x00" + suffix)
+    reply = _recv_exact(sock, 8)
+    if reply[0] != 0 or reply[1] != 0x5A:
+        raise OSError(f"SOCKS4 connect failed (code {reply[1]})")
+
+
+def _socks_connect(
+    proxy_parts: tuple[str, str, int, str, str], host: str, port: int, timeout: float,
+) -> socket.socket:
+    kind, phost, pport, user, password = proxy_parts
+    sock = socket.create_connection((phost, pport), timeout=timeout)
+    try:
+        sock.settimeout(timeout)
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        if kind == "socks5":
+            _socks5_handshake(sock, host, port, user, password)
+        elif kind == "socks4":
+            _socks4_handshake(sock, host, port, user)
+        else:
+            raise OSError(f"unsupported SOCKS proxy kind: {kind}")
+        return sock
+    except BaseException:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
+
+
+class _SocksHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host: str, port: int, *, proxy_parts: tuple[str, str, int, str, str], timeout: float) -> None:
+        super().__init__(host, port, timeout=timeout)
+        self._proxy_parts = proxy_parts
+
+    def connect(self) -> None:
+        self.sock = _socks_connect(self._proxy_parts, self.host, self.port, self.timeout)
+
+
+class _SocksHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(
+        self, host: str, port: int, *, proxy_parts: tuple[str, str, int, str, str],
+        timeout: float, context: ssl.SSLContext,
+    ) -> None:
+        super().__init__(host, port, timeout=timeout, context=context)
+        self._proxy_parts = proxy_parts
+
+    def connect(self) -> None:
+        raw = _socks_connect(self._proxy_parts, self.host, self.port, self.timeout)
+        try:
+            self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+        except BaseException:
+            try:
+                raw.close()
+            except OSError:
+                pass
+            raise
+
+
+def _direct_connection(url: str, proxy: str | None, timeout: float) -> tuple[Any, str, dict[str, str]]:
+    """Build an HTTP(S) connection and request target for direct or proxy route.
+
+    Uses ``http.client`` + ``socket`` only, so the standalone relay stays on
+    the standard library.  ``proxy=None`` is strictly direct: ambient
+    ``HTTP(S)_PROXY`` environment variables are never consulted.
+    """
+    parts = urlsplit(url)
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"unsupported upstream URL scheme: {scheme or '?'}")
+    host = str(parts.hostname or "")
+    if not host:
+        raise ValueError("upstream URL has no host")
+    try:
+        port = int(parts.port or (443 if scheme == "https" else 80))
+    except ValueError:
+        raise ValueError("upstream URL has an invalid port") from None
+    target = parts.path or "/"
+    if parts.query:
+        target += "?" + parts.query
+    extra_headers: dict[str, str] = {}
+    if not proxy:
+        if scheme == "https":
+            conn: Any = http.client.HTTPSConnection(host, port, timeout=timeout, context=_ssl_context())
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        return conn, target, extra_headers
+
+    kind, phost, pport, user, password = _proxy_parts(proxy)
+    if kind == "http":
+        auth = ""
+        if user or password:
+            token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+            auth = "Basic " + token
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(phost, pport, timeout=timeout, context=_ssl_context())
+            if auth:
+                conn.set_tunnel(host, port, headers={"Proxy-Authorization": auth})
+            else:
+                conn.set_tunnel(host, port)
+            return conn, target, extra_headers
+        # Plain HTTP through an HTTP proxy uses absolute-form requests, and
+        # Host must name the upstream rather than the proxy.
+        extra_headers["Host"] = parts.netloc.rsplit("@", 1)[-1]
+        if auth:
+            extra_headers["Proxy-Authorization"] = auth
+        return http.client.HTTPConnection(phost, pport, timeout=timeout), url, extra_headers
+
+    proxy_parts = (kind, phost, pport, user, password)
+    if scheme == "https":
+        conn = _SocksHTTPSConnection(
+            host, port, proxy_parts=proxy_parts, timeout=timeout, context=_ssl_context(),
+        )
+    else:
+        conn = _SocksHTTPConnection(host, port, proxy_parts=proxy_parts, timeout=timeout)
+    return conn, target, extra_headers
+
+
+def _close_connection(conn: Any) -> None:
+    if conn is None:
+        return
+    try:
+        conn.close()
+    except Exception:
+        pass
 
 
 def _direct_headers(cfg: IiiConfig, stream: bool) -> dict[str, str]:
@@ -1531,30 +1854,22 @@ def _parse_direct_json_response(raw: bytes, status: int) -> tuple[dict[str, Any]
 
 
 def _direct_post_json_sync(cfg: IiiConfig, body_bytes: bytes, proxy: str | None) -> tuple[dict[str, Any] | None, str]:
-    url = direct_chat_url(cfg)
-    req = urllib.request.Request(url, data=body_bytes, headers=_direct_headers(cfg, stream=False), method="POST")
-    opener = _direct_opener(proxy)
+    conn: Any = None
     try:
-        resp = opener.open(req, timeout=float(cfg.timeout_s))
-    except urllib.error.HTTPError as err:
-        try:
-            raw = err.read(MAX_ERROR_BODY)
-        except Exception:
-            raw = b""
-        return None, _http_error_text(err.code, err.headers, raw)
+        conn, target, extra_headers = _direct_connection(direct_chat_url(cfg), proxy, float(cfg.timeout_s))
+        headers = _direct_headers(cfg, stream=False)
+        headers.update(extra_headers)
+        conn.request("POST", target, body=body_bytes, headers=headers)
+        resp = conn.getresponse()
+        status = int(getattr(resp, "status", 200) or 200)
+        if status < 200 or status >= 300:
+            raw = resp.read(MAX_ERROR_BODY)
+            return None, _http_error_text(status, resp.headers, raw)
+        raw = resp.read()
     except Exception as err:
         return None, f"{err.__class__.__name__}: {str(err)[:250]}"
-    try:
-        try:
-            raw = resp.read()
-            status = int(getattr(resp, "status", 200) or 200)
-        finally:
-            try:
-                resp.close()
-            except Exception:
-                pass
-    except Exception as err:
-        return None, f"{err.__class__.__name__}: {str(err)[:250]}"
+    finally:
+        _close_connection(conn)
     return _parse_direct_json_response(raw, status)
 
 
@@ -1583,6 +1898,48 @@ def _is_client_error_text(text: str) -> bool:
     return status in ("400", "404", "413", "422")
 
 
+# ------------------------------------------------------ WARP route rotation
+def direct_rotate_script(cfg: IiiConfig) -> Path | None:
+    """Resolve the route rotation script for the direct transport."""
+    raw = (cfg.rotate_script or "").strip() or os.environ.get("GRETONG_ROTATE_SCRIPT", "").strip()
+    if raw:
+        path = Path(raw).expanduser()
+        if not path.is_absolute() and not path.exists():
+            candidate = home_dir() / path
+            if candidate.exists():
+                path = candidate
+        if path.exists():
+            return path
+    for candidate in (
+        home_dir() / "rotate.ps1",
+        warp_dir() / "rotate.ps1",
+        home_dir() / "rotate.sh",
+        home_dir() / "rotate.py",
+    ):
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _is_warp_rotate_script(script: Path) -> bool:
+    try:
+        return script.resolve() == (warp_dir() / "rotate.ps1").resolve()
+    except OSError:
+        return False
+
+
+def _rotate_argv(script: Path, port: int) -> list[str]:
+    suffix = script.suffix.lower()
+    if suffix == ".ps1":
+        return [
+            "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-File", str(script), "-PortArg", str(port),
+        ]
+    if suffix == ".py":
+        return [sys.executable, str(script), str(port)]
+    return [str(script), str(port)]
+
+
 class _DirectStreamSession:
     """One HTTPS attempt read on a worker thread, exposed as an asyncio queue."""
 
@@ -1592,6 +1949,7 @@ class _DirectStreamSession:
         self.proxy = proxy
         self.q: asyncio.Queue = asyncio.Queue()
         self.resp: Any = None
+        self.conn: Any = None
         self.closed = False
         self.task: asyncio.Task | None = None
         self.loop = asyncio.get_running_loop()
@@ -1607,25 +1965,31 @@ class _DirectStreamSession:
 
     def _run(self) -> None:
         resp = None
+        conn = None
         try:
-            req = urllib.request.Request(
-                direct_chat_url(self.cfg), data=self.body_bytes,
-                headers=_direct_headers(self.cfg, stream=True), method="POST",
+            conn, target, extra_headers = _direct_connection(
+                direct_chat_url(self.cfg), self.proxy, float(self.cfg.timeout_s),
             )
-            resp = _direct_opener(self.proxy).open(req, timeout=float(self.cfg.timeout_s))
+            headers = _direct_headers(self.cfg, stream=True)
+            headers.update(extra_headers)
+            conn.request("POST", target, body=self.body_bytes, headers=headers)
+            resp = conn.getresponse()
+            status = int(getattr(resp, "status", 200) or 200)
+            if status < 200 or status >= 300:
+                try:
+                    raw = resp.read(MAX_ERROR_BODY)
+                except Exception:
+                    raw = b""
+                self._put("http_error", _http_error_text(status, resp.headers, raw))
+                return
+            self.conn = conn
             self.resp = resp
-            self._put("open", int(getattr(resp, "status", 200) or 200))
+            self._put("open", status)
             while not self.closed:
                 raw = resp.readline()
                 if not raw:
                     break
                 self._put("line", raw)
-        except urllib.error.HTTPError as err:
-            try:
-                raw = err.read(MAX_ERROR_BODY)
-            except Exception:
-                raw = b""
-            self._put("http_error", _http_error_text(err.code, err.headers, raw))
         except Exception as err:
             if not self.closed:
                 self._put("exc", f"{err.__class__.__name__}: {str(err)[:250]}")
@@ -1635,6 +1999,7 @@ class _DirectStreamSession:
                     resp.close()
             except Exception:
                 pass
+            _close_connection(conn)
             self._put("end")
 
     async def aclose(self) -> None:
@@ -1643,6 +2008,12 @@ class _DirectStreamSession:
         if resp is not None:
             try:
                 await asyncio.to_thread(resp.close)
+            except Exception:
+                pass
+        conn = self.conn
+        if conn is not None:
+            try:
+                await asyncio.to_thread(_close_connection, conn)
             except Exception:
                 pass
         if self.task is not None and not self.task.done():
@@ -1823,7 +2194,13 @@ class IiiEngine:
         self._waiting = 0
         self._state_loaded = False
         self._probe_cache: dict[str, tuple[float, bool]] = {}
-        self.stats = {"requests": 0, "ok": 0, "failed": 0, "active": 0, "attempts": 0}
+        self._rotate_lock: asyncio.Lock | None = None
+        self._last_rotate_at = 0.0
+        self._route_rotated_at: dict[str, float] = {}
+        self.stats = {
+            "requests": 0, "ok": 0, "failed": 0, "active": 0, "attempts": 0,
+            "rotations": 0, "rotation_failures": 0,
+        }
 
     def _uses_direct(self, cfg: IiiConfig) -> bool:
         return cfg.transport != "cli" and not self._custom_attempt
@@ -2024,6 +2401,91 @@ class IiiEngine:
         if had and cfg is not None:
             self._save_state(cfg)
 
+    def _rotation_target(self, cfg: IiiConfig, proxy: str | None) -> tuple[Path, int] | None:
+        """Return ``(script, port)`` when ``proxy`` can be rotated on a 429."""
+        if not cfg.rotate_on_limit or not proxy:
+            return None
+        script = direct_rotate_script(cfg)
+        if script is None:
+            return None
+        host, port = _host_port(proxy)
+        if not host or port <= 0:
+            return None
+        if _is_warp_rotate_script(script):
+            warp_ports = {_host_port(url)[1] for url in warp_exit_urls()}
+            if port not in warp_ports:
+                return None
+        return script, port
+
+    async def _maybe_rotate(self, cfg: IiiConfig, proxy: str | None) -> bool:
+        """Run the rotation script once for a rate-limited route."""
+        target = self._rotation_target(cfg, proxy)
+        if target is None:
+            return False
+        script, port = target
+        if self._rotate_lock is None:
+            self._rotate_lock = asyncio.Lock()
+        async with self._rotate_lock:
+            now = time.time()
+            min_interval = max(0.0, float(cfg.rotate_min_interval_s if cfg.rotate_min_interval_s is not None else 20.0))
+            key = _route_key(proxy)
+            if min_interval > 0 and now - self._last_rotate_at < min_interval:
+                return False
+            if min_interval > 0 and now - self._route_rotated_at.get(key, 0.0) < min_interval:
+                return False
+            self._last_rotate_at = now
+            self._route_rotated_at[key] = now
+            timeout = max(5.0, float(cfg.rotate_timeout_s or 90.0))
+            proc: asyncio.subprocess.Process | None = None
+            ok = False
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *_rotate_argv(script, port),
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(proc.wait(), timeout=timeout)
+                ok = proc.returncode == 0
+            except BaseException as exc:
+                if proc is not None and proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=5.0)
+                    except Exception:
+                        pass
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                ok = False
+            if ok:
+                self.stats["rotations"] += 1
+                self._mark_success(proxy, cfg)
+                self._probe_cache[key] = (time.time() + 10.0, True)
+            else:
+                self.stats["rotation_failures"] += 1
+            return ok
+
+    async def _plan_for_request(self, cfg: IiiConfig) -> list[str | None]:
+        """Usable route plan; rotate one cooling route if everything is parked."""
+        plan = await self._usable_plan(cfg)
+        if plan or not self._uses_direct(cfg) or not cfg.rotate_on_limit:
+            return plan
+        now = time.time()
+        candidates: list[tuple[int, str]] = []
+        for proxy in effective_exits(cfg):
+            if proxy is None or self._rotation_target(cfg, proxy) is None:
+                continue
+            cooling = self._cooldowns.get(_route_key(proxy), 0.0) > now
+            candidates.append((0 if cooling else 1, proxy))
+        candidates.sort(key=lambda item: item[0])
+        for _priority, proxy in candidates:
+            if await self._maybe_rotate(cfg, proxy):
+                return [proxy]
+        return plan
+
     def _cooling_error(self, cfg: IiiConfig) -> IiiError:
         now = time.time()
         active = {k: until - now for k, until in self._cooldowns.items() if until > now}
@@ -2099,7 +2561,7 @@ class IiiEngine:
             if not isinstance(request_payload.get("messages"), list):
                 self.stats["failed"] += 1
                 raise IiiError(_encode_error_meta("messages must be a list", status=400, kind="invalid-request"))
-            plan = await self._usable_plan(cfg)
+            plan = await self._plan_for_request(cfg)
             if not plan:
                 self.stats["failed"] += 1
                 raise self._cooling_error(cfg)
@@ -2160,7 +2622,12 @@ class IiiEngine:
             raise
         self.stats["active"] += 1
         try:
-            for proxy in plan:
+            queue: list[str | None] = list(plan)
+            rotations_left = max(0, int(cfg.rotate_max_per_request if cfg.rotate_max_per_request is not None else 2))
+            index = 0
+            while index < len(queue):
+                proxy = queue[index]
+                index += 1
                 self.stats["attempts"] += 1
                 data, error = await self._direct_attempt_json(cfg, model_id, payload, proxy)
                 if data is not None:
@@ -2177,11 +2644,17 @@ class IiiEngine:
                     client_error = error
                     errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error)}")
                     break
-                self._mark_failure(
-                    cfg, proxy, error,
-                    retry_after=_limit_wait(error, cfg.limit_cooldown_s),
-                )
+                retry_after = _limit_wait(error, cfg.limit_cooldown_s)
+                self._mark_failure(cfg, proxy, error, retry_after=retry_after)
                 errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error)}")
+                if (
+                    retry_after is not None and proxy is not None and rotations_left > 0
+                    and self._rotation_target(cfg, proxy) is not None
+                ):
+                    rotations_left -= 1
+                    if await self._maybe_rotate(cfg, proxy):
+                        # Fresh WARP/proxy egress: retry the same route immediately.
+                        queue.insert(index, proxy)
         finally:
             self.stats["active"] -= 1
             sem.release()
@@ -2259,7 +2732,12 @@ class IiiEngine:
             raise
         handed_off = False
         try:
-            for proxy in plan:
+            queue: list[str | None] = list(plan)
+            rotations_left = max(0, int(cfg.rotate_max_per_request if cfg.rotate_max_per_request is not None else 2))
+            index = 0
+            while index < len(queue):
+                proxy = queue[index]
+                index += 1
                 self.stats["attempts"] += 1
                 body = _direct_body(payload, model_id, stream=True)
                 body_bytes = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
@@ -2301,11 +2779,18 @@ class IiiEngine:
                         client_error = error
                         errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error)}")
                         break
+                    retry_after = _limit_wait(error, cfg.limit_cooldown_s)
                     self._mark_failure(
-                        cfg, proxy, error or "empty answer",
-                        retry_after=_limit_wait(error, cfg.limit_cooldown_s),
+                        cfg, proxy, error or "empty answer", retry_after=retry_after,
                     )
                     errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error or 'empty answer')}")
+                    if (
+                        retry_after is not None and proxy is not None and rotations_left > 0
+                        and self._rotation_target(cfg, proxy) is not None
+                    ):
+                        rotations_left -= 1
+                        if await self._maybe_rotate(cfg, proxy):
+                            queue.insert(index, proxy)
                     continue
                 # First upstream chunk arrived: commit to this route and stream.
                 self._mark_success(proxy, cfg)
@@ -2522,10 +3007,19 @@ class IiiEngine:
             exits.append({"url": url, "up": up, "host": host, "port": port})
         cooldowns = self.cooldowns()
         catalog_info = self.catalog.describe()
+        script = direct_rotate_script(cfg)
         return {
             "enabled": cfg.effective_enabled,
             "transport": "cli" if not self._uses_direct(cfg) else "direct",
             "chat_url": direct_chat_url(cfg),
+            "rotation": {
+                "enabled": bool(cfg.rotate_on_limit),
+                "script": str(script) if script is not None else "",
+                "include_warp": bool(cfg.include_warp),
+                "min_interval_s": cfg.rotate_min_interval_s,
+                "max_per_request": cfg.rotate_max_per_request,
+                "timeout_s": cfg.rotate_timeout_s,
+            },
             "direct_user_agent": cfg.direct_user_agent or DIRECT_USER_AGENT,
             "cli": cfg.cli,
             "cli_exists": cfg.cli_exists,
@@ -2571,8 +3065,13 @@ class IiiEngine:
                 text = _direct_message_text(data)
                 result = IiiResult(text=text, error="" if text else (error or "empty answer"), proxy=proxy)
             else:
-                plan = await self._usable_plan(cfg)
-                for candidate in plan:
+                plan = await self._plan_for_request(cfg)
+                queue: list[str | None] = list(plan)
+                rotations_left = max(0, int(cfg.rotate_max_per_request if cfg.rotate_max_per_request is not None else 2))
+                index = 0
+                while index < len(queue):
+                    candidate = queue[index]
+                    index += 1
                     self.stats["attempts"] += 1
                     data, error = await self._direct_attempt_json(cfg, model_id, payload, candidate)
                     text = _direct_message_text(data)
@@ -2580,11 +3079,18 @@ class IiiEngine:
                         self._mark_success(candidate, cfg)
                         result = IiiResult(text=text, proxy=candidate)
                         break
+                    retry_after = _limit_wait(error, cfg.limit_cooldown_s)
                     self._mark_failure(
-                        cfg, candidate, error or "empty answer",
-                        retry_after=_limit_wait(error, cfg.limit_cooldown_s),
+                        cfg, candidate, error or "empty answer", retry_after=retry_after,
                     )
                     result = IiiResult(text="", error=error or "empty answer", proxy=candidate)
+                    if (
+                        retry_after is not None and candidate is not None and rotations_left > 0
+                        and self._rotation_target(cfg, candidate) is not None
+                    ):
+                        rotations_left -= 1
+                        if await self._maybe_rotate(cfg, candidate):
+                            queue.insert(index, candidate)
             return {
                 "ok": bool(result.text),
                 "text": result.text,

@@ -446,6 +446,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                 "version": __version__,
                 "transport": health.get("transport"),
                 "chat_url": health.get("chat_url"),
+                "rotation": health.get("rotation", {}),
                 "cli": bool(health.get("cli_exists")),
                 "cli_exists": bool(health.get("cli_exists")),
                 "exits": exits,

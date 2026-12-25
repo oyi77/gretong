@@ -448,17 +448,21 @@ def cmd_iii(args: list[str]) -> int:
             "cli", "profile", "work", "default_model", "models_url",
             "relay_token", "nine_router_db", "nine_router_combo", "nine_router_prefix",
             "exit_file", "fallback_base_url", "fallback_model", "fallback_token",
-            "transport", "direct_user_agent",
+            "transport", "direct_user_agent", "rotate_script",
         }
-        int_keys = {"timeout_s", "max_parallel", "max_queue"}
+        int_keys = {
+            "timeout_s", "max_parallel", "max_queue", "rotate_max_per_request",
+        }
         float_keys = {
             "direct_cooldown_s", "exit_cooldown_s", "models_ttl_s",
             "cli_probe_timeout_s", "monitor_interval_s", "queue_timeout_s",
             "limit_cooldown_s", "fallback_timeout_s",
+            "rotate_timeout_s", "rotate_min_interval_s",
         }
         bool_keys = {
             "direct_first", "verify_cli_models", "strict_models",
             "sync_nine_router", "persist_state", "fallback_first",
+            "include_warp", "rotate_on_limit",
         }
         list_keys = {"exits", "pinned_models", "exclude_models"}
         try:

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import shutil
+import socket
 import tempfile
 import threading
 import time
@@ -31,6 +33,7 @@ from gretong.iii import (  # noqa: E402
     _limit_wait,
     classify_iii_error,
     effective_exits,
+    warp_exit_urls,
 )
 from gretong.paths import ensure_home  # noqa: E402
 from gretong.relay import RelayServer, fallback_endpoint  # noqa: E402
@@ -50,6 +53,9 @@ _ENV_KEYS = (
     "III_DIRECT_FIRST", "III_STRICT_MODELS", "III_VERIFY_CLI_MODELS",
     "III_FALLBACK_URL", "III_FALLBACK_MODEL", "III_FALLBACK_TOKEN", "III_FALLBACK_FIRST",
     "III_TRANSPORT", "III_DIRECT_USER_AGENT",
+    "III_INCLUDE_WARP", "III_ROTATE_ON_LIMIT", "III_ROTATE_SCRIPT",
+    "III_ROTATE_TIMEOUT", "III_ROTATE_MIN_INTERVAL", "III_ROTATE_MAX_PER_REQUEST",
+    "GRETONG_ROTATE_SCRIPT",
 )
 
 
@@ -1025,11 +1031,604 @@ class DirectTransportTests(ReliabilityBase, unittest.IsolatedAsyncioTestCase):
             relay.stop_loop()
 
 
+def _recv_exact_sock(sock: socket.socket, size: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = sock.recv(size - len(buf))
+        if not chunk:
+            raise OSError("mock socket closed early")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _relay_sockets(src: socket.socket, dst: socket.socket) -> None:
+    try:
+        while True:
+            data = src.recv(65536)
+            if not data:
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    finally:
+        try:
+            dst.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+class _Listener:
+    def __init__(self) -> None:
+        self._stop = threading.Event()
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(32)
+        self._sock.settimeout(0.2)
+        self.port = int(self._sock.getsockname()[1])
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=2)
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                client, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle, args=(client,), daemon=True).start()
+
+    def _handle(self, client: socket.socket) -> None:  # pragma: no cover - overridden
+        raise NotImplementedError
+
+
+class MockSocks5Proxy(_Listener):
+    """Minimal no-auth SOCKS5 CONNECT proxy for direct-transport tests."""
+
+    def __init__(self) -> None:
+        self.connects: list[tuple[str, int]] = []
+        super().__init__()
+
+    def _handle(self, client: socket.socket) -> None:
+        upstream: socket.socket | None = None
+        try:
+            client.settimeout(5.0)
+            ver, nmethods = _recv_exact_sock(client, 2)
+            methods = _recv_exact_sock(client, nmethods)
+            if ver != 5 or 0 not in methods:
+                client.sendall(b"\x05\xff")
+                return
+            client.sendall(b"\x05\x00")
+            ver, cmd, _rsv, atyp = _recv_exact_sock(client, 4)
+            if ver != 5 or cmd != 1:
+                client.sendall(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
+                return
+            if atyp == 1:
+                host = socket.inet_ntoa(_recv_exact_sock(client, 4))
+            elif atyp == 3:
+                length = _recv_exact_sock(client, 1)[0]
+                host = _recv_exact_sock(client, length).decode("idna")
+            elif atyp == 4:
+                host = socket.inet_ntop(socket.AF_INET6, _recv_exact_sock(client, 16))
+            else:
+                client.sendall(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+                return
+            port = int.from_bytes(_recv_exact_sock(client, 2), "big")
+            self.connects.append((host, port))
+            upstream = socket.create_connection((host, port), timeout=5.0)
+            client.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+            threading.Thread(target=_relay_sockets, args=(upstream, client), daemon=True).start()
+            _relay_sockets(client, upstream)
+        except OSError:
+            pass
+        finally:
+            for sock in (upstream, client):
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+
+
+class MockHttpProxy(_Listener):
+    """Minimal HTTP proxy: CONNECT tunnelling and absolute-form stub responses."""
+
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+        self.connects: list[tuple[str, int]] = []
+        super().__init__()
+
+    def _handle(self, client: socket.socket) -> None:
+        try:
+            client.settimeout(5.0)
+            head = b""
+            while b"\r\n\r\n" not in head:
+                chunk = client.recv(4096)
+                if not chunk:
+                    return
+                head += chunk
+            block, rest = head.split(b"\r\n\r\n", 1)
+            lines = block.decode("latin1").split("\r\n")
+            method, target, _version = lines[0].split(" ", 2)
+            headers: dict[str, str] = {}
+            for raw_line in lines[1:]:
+                if ":" in raw_line:
+                    key, value = raw_line.split(":", 1)
+                    headers[key.strip().lower()] = value.strip()
+            if method == "CONNECT":
+                host, _, port = target.rpartition(":")
+                host = host.strip("[]")
+                self.connects.append((host, int(port)))
+                upstream = socket.create_connection((host, int(port)), timeout=5.0)
+                client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                threading.Thread(target=_relay_sockets, args=(upstream, client), daemon=True).start()
+                _relay_sockets(client, upstream)
+                try:
+                    upstream.close()
+                except OSError:
+                    pass
+                return
+            length = int(headers.get("content-length") or 0)
+            while len(rest) < length:
+                chunk = client.recv(4096)
+                if not chunk:
+                    break
+                rest += chunk
+            self.requests.append({
+                "method": method,
+                "target": target,
+                "headers": headers,
+                "body": rest[:length],
+            })
+            payload = json.dumps({
+                "id": "proxy-up", "object": "chat.completion", "model": BIG,
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "PROXY OK"},
+                    "finish_reason": "stop",
+                }],
+            }).encode("utf-8")
+            client.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                + f"Content-Length: {len(payload)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                + payload
+            )
+        except OSError:
+            pass
+        finally:
+            try:
+                client.close()
+            except OSError:
+                pass
+
+
+class _PlainTLSContext:
+    """Identity wrapper so proxy tunnels can be tested over loopback HTTP."""
+
+    def wrap_socket(self, sock: socket.socket, server_hostname: str | None = None) -> socket.socket:
+        del server_hostname
+        return sock
+
+
+class DirectProxyRotationTests(ReliabilityBase, unittest.IsolatedAsyncioTestCase):
+    """Native SOCKS5/HTTP proxy support and WARP rotate-on-429 for direct."""
+
+    async def asyncSetUp(self) -> None:
+        ReliabilityBase.setUp(self)
+
+    async def asyncTearDown(self) -> None:
+        ReliabilityBase.tearDown(self)
+
+    def _mock(self, respond):  # noqa: ANN001, ANN202
+        server, thread, base, requests = _start_mock(respond)
+        self.addCleanup(DirectTransportTests._stop, server, thread)
+        return base, requests
+
+    def _socks(self) -> MockSocks5Proxy:
+        proxy = MockSocks5Proxy()
+        self.addCleanup(proxy.close)
+        return proxy
+
+    def _http_proxy(self) -> MockHttpProxy:
+        proxy = MockHttpProxy()
+        self.addCleanup(proxy.close)
+        return proxy
+
+    def _plain_tls(self) -> None:
+        import gretong.iii as iii_mod
+
+        saved = iii_mod._SSL_CONTEXT
+        iii_mod._SSL_CONTEXT = _PlainTLSContext()
+        self.addCleanup(setattr, iii_mod, "_SSL_CONTEXT", saved)
+
+    def _rotate_script(self, code: int = 0) -> tuple[Path, Path]:
+        log = self.home / "rotate.log"
+        script = self.home / "fake-rotate.py"
+        script.write_text(
+            "import os, sys\n"
+            "with open(os.environ['FAKE_ROTATE_LOG'], 'a', encoding='utf-8') as fh:\n"
+            "    fh.write(sys.argv[1] + '\\n')\n"
+            "sys.exit(int(os.environ.get('FAKE_ROTATE_EXIT', '0')))\n",
+            encoding="utf-8",
+        )
+        os.environ["FAKE_ROTATE_LOG"] = str(log)
+        os.environ["FAKE_ROTATE_EXIT"] = str(code)
+        self.addCleanup(os.environ.pop, "FAKE_ROTATE_LOG", None)
+        self.addCleanup(os.environ.pop, "FAKE_ROTATE_EXIT", None)
+        return script, log
+
+    def _warp_conf(self, port: int, name: str = "proxy-1.conf", bind: str = "127.0.0.1") -> None:
+        wdir = self.home / "warp"
+        wdir.mkdir(parents=True, exist_ok=True)
+        (wdir / name).write_text(
+            f"[socks5]\nBindAddress = {bind}:{port}\n", encoding="utf-8",
+        )
+
+    def _engine(self, cfg: IiiConfig) -> IiiEngine:
+        return IiiEngine(self._catalog(cfg), config_loader=lambda: cfg)
+
+    @staticmethod
+    def _ok_chunk(handler: BaseHTTPRequestHandler, text: str) -> None:
+        _send_json(handler, 200, {
+            "id": "up-ok", "object": "chat.completion", "model": BIG,
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": text},
+                "finish_reason": "stop",
+            }],
+            "usage": {"prompt_tokens": 2, "completion_tokens": 2, "total_tokens": 4},
+        })
+
+    @staticmethod
+    def _limit(handler: BaseHTTPRequestHandler) -> None:
+        _send_json(
+            handler, 429,
+            {"type": "error", "error": {"type": "FreeUsageLimitError", "message": "Free usage limit reached."}},
+            {"Retry-After": "90"},
+        )
+
+    async def test_socks5_exit_forwards_json_and_stream_payloads(self) -> None:
+        def respond(handler: BaseHTTPRequestHandler, body: dict[str, Any], requests: list[Any]) -> None:
+            if not body.get("stream"):
+                self._ok_chunk(handler, "SOCKS JSON OK")
+                return
+            base_chunk = {"id": "cmpl-socks", "object": "chat.completion.chunk", "created": 1, "model": body.get("model")}
+            _send_sse(handler, [
+                {**base_chunk, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "SOCKS"}, "finish_reason": None}]},
+                {**base_chunk, "choices": [{"index": 0, "delta": {"content": " stream"}, "finish_reason": None}]},
+                {**base_chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                b"data: [DONE]\n\n",
+            ])
+
+        base, requests = self._mock(respond)
+        mock_port = int(base.rsplit(":", 1)[1])
+        socks = self._socks()
+        self._plain_tls()
+        cfg = IiiConfig(
+            enabled=True, transport="direct", exits=[f"socks5://127.0.0.1:{socks.port}"],
+            include_warp=False, rotate_on_limit=False, direct_first=False,
+            timeout_s=10, persist_state=False, models_url=base.replace("http://", "https://") + "/v1/models",
+        )
+        engine = self._engine(cfg)
+        messages = [
+            {"role": "system", "content": "remote system"},
+            {"role": "assistant", "content": "prior"},
+            {"role": "user", "content": "latest"},
+        ]
+        out = await engine.complete("@grt/iii/" + BIG, {
+            "messages": messages, "temperature": 0.25, "tools": [{"type": "function", "function": {"name": "f"}}],
+        })
+        assert out.data is not None
+        self.assertEqual(out.data["choices"][0]["message"]["content"], "SOCKS JSON OK")
+        self.assertEqual(requests[0]["path"], "/v1/chat/completions")
+        self.assertEqual(requests[0]["body"]["messages"], messages)
+        self.assertEqual(requests[0]["body"]["temperature"], 0.25)
+        self.assertEqual(requests[0]["headers"].get("host"), f"127.0.0.1:{mock_port}")
+
+        streamed = await engine.complete("@grt/iii/" + BIG, {
+            "messages": messages, "stream_options": {"include_usage": True},
+        }, stream=True)
+        self.assertTrue(streamed.stream)
+        text = b"".join([chunk async for chunk in streamed.chunks]).decode("utf-8")  # type: ignore[union-attr]
+        self.assertIn('"content":"SOCKS"', text)
+        self.assertIn('"content":" stream"', text)
+        self.assertTrue(text.rstrip().endswith("data: [DONE]"))
+        self.assertEqual(requests[1]["body"]["messages"], messages)
+        self.assertTrue(requests[1]["body"]["stream"])
+        self.assertEqual(socks.connects, [("127.0.0.1", mock_port), ("127.0.0.1", mock_port)])
+        self.assertEqual(engine.stats["ok"], 2)
+        self.assertEqual(engine.stats["active"], 0)
+
+    async def test_http_connect_proxy_tunnels_upstream_requests(self) -> None:
+        base, requests = self._mock(
+            lambda handler, body, reqs: self._ok_chunk(handler, "CONNECT OK")
+        )
+        mock_port = int(base.rsplit(":", 1)[1])
+        proxy = self._http_proxy()
+        self._plain_tls()
+        cfg = IiiConfig(
+            enabled=True, transport="direct", exits=[f"http://127.0.0.1:{proxy.port}"],
+            include_warp=False, rotate_on_limit=False, direct_first=False,
+            timeout_s=10, persist_state=False, models_url=base.replace("http://", "https://") + "/v1/models",
+        )
+        engine = self._engine(cfg)
+        out = await engine.complete("@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "hi"}]})
+        assert out.data is not None
+        self.assertEqual(out.data["choices"][0]["message"]["content"], "CONNECT OK")
+        self.assertEqual(proxy.connects, [("127.0.0.1", mock_port)])
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(requests[0]["path"], "/v1/chat/completions")
+        self.assertEqual(requests[0]["body"]["messages"], [{"role": "user", "content": "hi"}])
+
+    async def test_http_proxy_plain_http_uses_absolute_form_host_and_auth(self) -> None:
+        proxy = self._http_proxy()
+        cfg = IiiConfig(
+            enabled=True, transport="direct",
+            exits=[f"http://alice:s3cret@127.0.0.1:{proxy.port}"],
+            include_warp=False, rotate_on_limit=False, direct_first=False,
+            timeout_s=10, persist_state=False, models_url="http://upstream.invalid/v1/models",
+        )
+        engine = self._engine(cfg)
+        out = await engine.complete("@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "plain"}]})
+        assert out.data is not None
+        self.assertEqual(out.data["choices"][0]["message"]["content"], "PROXY OK")
+        self.assertEqual(len(proxy.requests), 1)
+        sent = proxy.requests[0]
+        self.assertEqual(sent["method"], "POST")
+        self.assertEqual(sent["target"], "http://upstream.invalid/v1/chat/completions")
+        self.assertEqual(sent["headers"].get("host"), "upstream.invalid")
+        expected_auth = "Basic " + base64.b64encode(b"alice:s3cret").decode("ascii")
+        self.assertEqual(sent["headers"].get("proxy-authorization"), expected_auth)
+        self.assertEqual(json.loads(sent["body"])["messages"], [{"role": "user", "content": "plain"}])
+
+    async def test_429_on_auto_discovered_warp_slot_rotates_and_retries_json(self) -> None:
+        state = {"calls": 0}
+
+        def respond(handler: BaseHTTPRequestHandler, body: dict[str, Any], requests: list[Any]) -> None:
+            state["calls"] += 1
+            if state["calls"] == 1:
+                self._limit(handler)
+            else:
+                self._ok_chunk(handler, "ROTATED OK")
+
+        base, requests = self._mock(respond)
+        socks = self._socks()
+        self._warp_conf(socks.port)
+        script, log = self._rotate_script(0)
+        cfg = IiiConfig(
+            enabled=True, transport="direct", exits=[], include_warp=True,
+            rotate_on_limit=True, rotate_script=str(script), rotate_min_interval_s=0.0,
+            rotate_max_per_request=2, rotate_timeout_s=30.0, direct_first=False,
+            timeout_s=10, persist_state=False, models_url=base + "/v1/models",
+        )
+        route = f"socks5://127.0.0.1:{socks.port}"
+        self.assertEqual(warp_exit_urls(), [route])
+        self.assertEqual(effective_exits(cfg), [route])
+        engine = self._engine(cfg)
+        out = await engine.complete("@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "rotate"}]})
+        assert out.data is not None
+        self.assertEqual(out.data["choices"][0]["message"]["content"], "ROTATED OK")
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(log.read_text(encoding="utf-8").splitlines(), [str(socks.port)])
+        self.assertEqual(engine.stats["rotations"], 1)
+        self.assertEqual(engine.stats["rotation_failures"], 0)
+        self.assertEqual(engine.stats["attempts"], 2)
+        self.assertEqual(engine.stats["ok"], 1)
+        self.assertNotIn(route, engine.cooldowns())
+        self.assertNotIn("direct", engine.cooldowns())
+        health = await engine.health()
+        self.assertTrue(health["rotation"]["enabled"])
+        self.assertEqual(health["rotation"]["script"], str(script))
+        self.assertEqual(health["rotation"]["max_per_request"], 2)
+
+    async def test_429_on_rotated_route_retries_streaming_request(self) -> None:
+        state = {"calls": 0}
+
+        def respond(handler: BaseHTTPRequestHandler, body: dict[str, Any], requests: list[Any]) -> None:
+            state["calls"] += 1
+            if state["calls"] == 1:
+                self._limit(handler)
+                return
+            chunk = {"id": "cmpl-r", "object": "chat.completion.chunk", "created": 1, "model": body.get("model")}
+            _send_sse(handler, [
+                {**chunk, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "ROTATED STREAM"}, "finish_reason": None}]},
+                {**chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                b"data: [DONE]\n\n",
+            ])
+
+        base, requests = self._mock(respond)
+        socks = self._socks()
+        self._warp_conf(socks.port)
+        script, log = self._rotate_script(0)
+        cfg = IiiConfig(
+            enabled=True, transport="direct", exits=[], include_warp=True,
+            rotate_on_limit=True, rotate_script=str(script), rotate_min_interval_s=0.0,
+            rotate_max_per_request=2, direct_first=False,
+            timeout_s=10, persist_state=False, models_url=base + "/v1/models",
+        )
+        engine = self._engine(cfg)
+        completion = await engine.complete(
+            "@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "stream rotate"}]}, stream=True,
+        )
+        self.assertTrue(completion.stream)
+        text = b"".join([chunk async for chunk in completion.chunks]).decode("utf-8")  # type: ignore[union-attr]
+        self.assertIn("ROTATED STREAM", text)
+        self.assertTrue(text.rstrip().endswith("data: [DONE]"))
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(requests[0]["body"]["stream"])
+        self.assertTrue(requests[1]["body"]["stream"])
+        self.assertEqual(log.read_text(encoding="utf-8").splitlines(), [str(socks.port)])
+        self.assertEqual(engine.stats["rotations"], 1)
+        self.assertEqual(engine.stats["attempts"], 2)
+        self.assertEqual(engine.stats["active"], 0)
+
+    async def test_rotation_failure_keeps_cooldowns_and_reports_aggregate_429(self) -> None:
+        base, requests = self._mock(lambda handler, body, reqs: self._limit(handler))
+        socks = self._socks()
+        self._warp_conf(socks.port)
+        script, log = self._rotate_script(1)
+        cfg = IiiConfig(
+            enabled=True, transport="direct", exits=[], include_warp=True,
+            rotate_on_limit=True, rotate_script=str(script), rotate_min_interval_s=0.0,
+            rotate_max_per_request=2, direct_first=False,
+            timeout_s=10, persist_state=False, models_url=base + "/v1/models",
+        )
+        route = f"socks5://127.0.0.1:{socks.port}"
+        engine = self._engine(cfg)
+        with self.assertRaises(IiiError) as ctx:
+            await engine.complete("@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "fail"}]})
+        self.assertTrue(ctx.exception.limit)
+        status, code, _kind, _message, ra = classify_iii_error(ctx.exception)
+        self.assertEqual((status, code), (429, "rate_limit_exceeded"))
+        self.assertGreaterEqual(float(ra or 0), 80.0)
+        self.assertEqual(len(requests), 2)  # rotated route was not retried, then direct
+        self.assertEqual(log.read_text(encoding="utf-8").splitlines(), [str(socks.port)])
+        self.assertEqual(engine.stats["rotations"], 0)
+        self.assertEqual(engine.stats["rotation_failures"], 1)
+        self.assertEqual(engine.stats["attempts"], 2)
+        self.assertIn(route, engine.cooldowns())
+        self.assertIn("direct", engine.cooldowns())
+
+    async def test_rotation_cap_limits_retries_per_request(self) -> None:
+        base, requests = self._mock(lambda handler, body, reqs: self._limit(handler))
+        socks = self._socks()
+        self._warp_conf(socks.port)
+        script, log = self._rotate_script(0)
+        cfg = IiiConfig(
+            enabled=True, transport="direct", exits=[], include_warp=True,
+            rotate_on_limit=True, rotate_script=str(script), rotate_min_interval_s=0.0,
+            rotate_max_per_request=1, direct_first=False,
+            timeout_s=10, persist_state=False, models_url=base + "/v1/models",
+        )
+        engine = self._engine(cfg)
+        with self.assertRaises(IiiError):
+            await engine.complete("@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "cap"}]})
+        # proxy 429 -> rotate -> retry proxy 429 (cap exhausted, no second rotation) -> direct 429
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(log.read_text(encoding="utf-8").splitlines(), [str(socks.port)])
+        self.assertEqual(engine.stats["rotations"], 1)
+        self.assertEqual(engine.stats["attempts"], 3)
+
+    async def test_rotation_throttle_skips_script_within_min_interval(self) -> None:
+        base, requests = self._mock(lambda handler, body, reqs: self._limit(handler))
+        socks = self._socks()
+        self._warp_conf(socks.port)
+        script, log = self._rotate_script(0)
+        cfg = IiiConfig(
+            enabled=True, transport="direct", exits=[], include_warp=True,
+            rotate_on_limit=True, rotate_script=str(script), rotate_min_interval_s=60.0,
+            rotate_max_per_request=2, direct_first=False,
+            timeout_s=10, persist_state=False, models_url=base + "/v1/models",
+        )
+        engine = self._engine(cfg)
+        with self.assertRaises(IiiError) as first:
+            await engine.complete("@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "first"}]})
+        self.assertTrue(first.exception.limit)
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 1)
+
+        with self.assertRaises(IiiError) as second:
+            await engine.complete("@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "second"}]})
+        self.assertTrue(second.exception.limit)
+        self.assertIn("cooling down", str(second.exception))
+        self.assertGreater(float(second.exception.retry_after_s or 0), 0.0)
+        self.assertEqual(len(requests), 3)  # no upstream attempt while parked/throttled
+        self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 1)
+        self.assertEqual(engine.stats["rotations"], 1)
+
+    async def test_all_routes_cooling_recovers_by_rotating_warp_route(self) -> None:
+        state = {"calls": 0}
+
+        def respond(handler: BaseHTTPRequestHandler, body: dict[str, Any], requests: list[Any]) -> None:
+            state["calls"] += 1
+            if state["calls"] <= 3:
+                self._limit(handler)
+            else:
+                self._ok_chunk(handler, "RECOVERED")
+
+        base, requests = self._mock(respond)
+        socks = self._socks()
+        self._warp_conf(socks.port)
+        script, log = self._rotate_script(0)
+        cfg = IiiConfig(
+            enabled=True, transport="direct", exits=[], include_warp=True,
+            rotate_on_limit=True, rotate_script=str(script), rotate_min_interval_s=0.0,
+            rotate_max_per_request=1, direct_first=False,
+            timeout_s=10, persist_state=False, models_url=base + "/v1/models",
+        )
+        route = f"socks5://127.0.0.1:{socks.port}"
+        engine = self._engine(cfg)
+        with self.assertRaises(IiiError):
+            await engine.complete("@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "park all"}]})
+        self.assertEqual(len(requests), 3)
+        self.assertEqual(engine.stats["rotations"], 1)
+        self.assertIn(route, engine.cooldowns())
+        self.assertIn("direct", engine.cooldowns())
+
+        out = await engine.complete("@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "recover"}]})
+        assert out.data is not None
+        self.assertEqual(out.data["choices"][0]["message"]["content"], "RECOVERED")
+        self.assertEqual(len(requests), 4)
+        self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 2)
+        self.assertEqual(engine.stats["rotations"], 2)
+        self.assertEqual(engine.stats["attempts"], 4)
+        self.assertNotIn(route, engine.cooldowns())
+        self.assertIn("direct", engine.cooldowns())
+
+    async def test_warp_rotate_script_only_targets_discovered_warp_slots(self) -> None:
+        socks = self._socks()
+        wdir = self.home / "warp"
+        wdir.mkdir(parents=True, exist_ok=True)
+        (wdir / "rotate.ps1").write_text("exit 0\n", encoding="utf-8")
+        self._warp_conf(socks.port, name="proxy-1.conf", bind="127.0.0.1")
+        self._warp_conf(41967, name="proxy-2.conf", bind="0.0.0.0")
+        (wdir / "proxy-3.conf").write_text("[http]\nBindAddress = 0.0.0.0:9999\n", encoding="utf-8")
+        self.assertEqual(warp_exit_urls(), [
+            f"socks5://127.0.0.1:{socks.port}", "socks5://127.0.0.1:41967",
+        ])
+        cfg = IiiConfig(
+            enabled=True, transport="direct", exits=[], include_warp=True,
+            rotate_on_limit=True, rotate_script="", timeout_s=10, persist_state=False,
+        )
+        engine = IiiEngine(self._catalog(cfg), config_loader=lambda: cfg)
+        target = engine._rotation_target(cfg, f"socks5://127.0.0.1:{socks.port}")
+        assert target is not None
+        self.assertEqual(target[1], socks.port)
+        self.assertEqual(target[0], wdir / "rotate.ps1")
+        # Default warp script must not be invoked for arbitrary or HTTP proxy ports.
+        self.assertIsNone(engine._rotation_target(cfg, "socks5://127.0.0.1:55555"))
+        self.assertIsNone(engine._rotation_target(cfg, "http://127.0.0.1:8123"))
+        self.assertIsNone(engine._rotation_target(cfg, None))
+        # CLI transport rejects SOCKS5 slots, so WARP routes must be filtered out.
+        cfg_cli = IiiConfig(enabled=True, transport="cli", exits=[], include_warp=True)
+        self.assertEqual(effective_exits(cfg_cli), [])
+        cfg_no_warp = IiiConfig(enabled=True, transport="direct", exits=[], include_warp=False)
+        self.assertEqual(effective_exits(cfg_no_warp), [])
+        # Explicit exits are deduped against auto-discovered WARP slots.
+        cfg_explicit = IiiConfig(
+            enabled=True, transport="direct", exits=[f"socks5://127.0.0.1:{socks.port}"], include_warp=True,
+        )
+        self.assertEqual(effective_exits(cfg_explicit), [
+            f"socks5://127.0.0.1:{socks.port}", "socks5://127.0.0.1:41967",
+        ])
+        cfg.rotate_on_limit = False
+        self.assertIsNone(engine._rotation_target(cfg, f"socks5://127.0.0.1:{socks.port}"))
+
+
 def load_tests(loader, tests, pattern):  # noqa: ANN001
     suite = unittest.TestSuite()
     for case in (
         RetryAfterParsingTests, EngineReliabilityTests, DirectTransportTests,
-        RelayFallbackTests, GatewayFallbackTests,
+        DirectProxyRotationTests, RelayFallbackTests, GatewayFallbackTests,
     ):
         suite.addTests(loader.loadTestsFromTestCase(case))
     return suite

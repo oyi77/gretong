@@ -39,6 +39,8 @@ _III_ENV = (
     "III_MAX_PARALLEL", "III_MODELS_URL", "III_MODELS_TTL", "III_DIRECT_FIRST",
     "III_VERIFY_CLI_MODELS", "III_STRICT_MODELS", "III_DISABLED",
     "III_TRANSPORT", "III_DIRECT_USER_AGENT",
+    "III_INCLUDE_WARP", "III_ROTATE_ON_LIMIT", "III_ROTATE_SCRIPT",
+    "III_ROTATE_TIMEOUT", "III_ROTATE_MIN_INTERVAL", "III_ROTATE_MAX_PER_REQUEST",
 )
 
 FEED = {
@@ -163,11 +165,21 @@ class ConfigTests(BaseCase):
         self.assertFalse(cfg.verify_cli_models)
         self.assertEqual(cfg.max_parallel, 4)
         self.assertEqual(cfg.exits, ["http://127.0.0.1:8123", "http://127.0.0.1:8125"])
+        self.assertTrue(cfg.include_warp)
+        self.assertTrue(cfg.rotate_on_limit)
+        self.assertEqual(cfg.rotate_script, "")
+        self.assertEqual(cfg.rotate_max_per_request, 2)
         cfg.enabled = True
         cfg.exits = ["http://127.0.0.1:9001"]
         cfg.max_parallel = 7
         cfg.strict_models = True
         cfg.pinned_models = ["big-pickle"]
+        cfg.include_warp = False
+        cfg.rotate_on_limit = False
+        cfg.rotate_script = "C:/tools/rotate.ps1"
+        cfg.rotate_timeout_s = 45.0
+        cfg.rotate_min_interval_s = 12.0
+        cfg.rotate_max_per_request = 3
         cfg.save()
         again = IiiConfig.load()
         self.assertTrue(again.enabled)
@@ -175,18 +187,37 @@ class ConfigTests(BaseCase):
         self.assertEqual(again.max_parallel, 7)
         self.assertTrue(again.strict_models)
         self.assertEqual(again.pinned_models, ["big-pickle"])
+        self.assertFalse(again.include_warp)
+        self.assertFalse(again.rotate_on_limit)
+        self.assertEqual(again.rotate_script, "C:/tools/rotate.ps1")
+        self.assertEqual(again.rotate_timeout_s, 45.0)
+        self.assertEqual(again.rotate_min_interval_s, 12.0)
+        self.assertEqual(again.rotate_max_per_request, 3)
+        self.assertEqual(again.to_dict()["rotate_max_per_request"], 3)
 
         os.environ["III_MAX_PARALLEL"] = "2"
         os.environ["III_EXITS"] = "http://127.0.0.1:7001,http://127.0.0.1:7002"
         os.environ["III_DISABLED"] = "1"
         os.environ["III_STRICT_MODELS"] = "0"
         os.environ["III_VERIFY_CLI_MODELS"] = "1"
+        os.environ["III_INCLUDE_WARP"] = "1"
+        os.environ["III_ROTATE_ON_LIMIT"] = "1"
+        os.environ["III_ROTATE_SCRIPT"] = "C:/tools/env-rotate.ps1"
+        os.environ["III_ROTATE_TIMEOUT"] = "30"
+        os.environ["III_ROTATE_MIN_INTERVAL"] = "5"
+        os.environ["III_ROTATE_MAX_PER_REQUEST"] = "4"
         loaded = IiiConfig.load()
         self.assertEqual(loaded.max_parallel, 2)
         self.assertEqual(loaded.exits, ["http://127.0.0.1:7001", "http://127.0.0.1:7002"])
         self.assertFalse(loaded.strict_models)
         self.assertTrue(loaded.verify_cli_models)
         self.assertFalse(loaded.effective_enabled)
+        self.assertTrue(loaded.include_warp)
+        self.assertTrue(loaded.rotate_on_limit)
+        self.assertEqual(loaded.rotate_script, "C:/tools/env-rotate.ps1")
+        self.assertEqual(loaded.rotate_timeout_s, 30.0)
+        self.assertEqual(loaded.rotate_min_interval_s, 5.0)
+        self.assertEqual(loaded.rotate_max_per_request, 4)
 
 
 class CatalogTests(unittest.IsolatedAsyncioTestCase):

@@ -51,8 +51,9 @@ workspace, agent prompt, session or CLI involved:
 ```
   @grt/iii/<id> ──▶ III engine (async)
                       │  dynamic catalog (store/iii-models.json)
-                      │  direct first, then HTTP exits round-robin
+                      │  direct first, then HTTP/SOCKS5 exits round-robin
                       │  per-route cooldowns + TCP liveness probes
+                      │  WARP/warp/*.conf discovery + rotate-and-retry on 429
                       ▼
                 POST https://opencode.ai/inference/openai/v1/chat/completions
                   Authorization: Bearer public
@@ -134,7 +135,10 @@ One-line installers live in the repo root:
 
 SOCKS5 support for WARP routes (`aiohttp-socks`) is included in the core
 dependencies, so `pip install` already enables SOCKS5 routes; the historical
-`pip install "gretong[socks]"` extra remains as an alias.
+`pip install "gretong[socks]"` extra remains as an alias.  The `direct`
+transport also speaks SOCKS5/SOCKS5h, SOCKS4 and HTTP proxies using only the
+standard library, so the standalone relay needs no extra dependency for WARP
+slots or HTTP exits.
 
 ## Usage
 
@@ -183,7 +187,9 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
   `III_MODELS_URL` (`.../models` -> `.../chat/completions`).  Requests carry
   `Authorization: Bearer public` and the official CLI's `User-Agent` header
   (`III_DIRECT_USER_AGENT` overrides it); no account, token, workspace or CLI
-  is required.  `transport: "cli"` keeps the legacy
+  is required.  `transport: "direct"` accepts HTTP and SOCKS5/SOCKS4 exits,
+  discovers local WARP wireproxy slots (`warp/*.conf`) and rotates them on
+  upstream `429` (see *WARP route rotation on 429*).  `transport: "cli"` keeps the legacy
   `opencode-cli.exe run --standalone --format json --model opencode/<id> --auto`
   lane (agentic, rooted at `work`, soft-hint parameters and prompt-based tool
   shims) for users who explicitly want it.  The `direct` default is also what
@@ -228,11 +234,41 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
   `Retry-After` instead of growing memory unboundedly.
 * **Exit lists.** `exits` accepts comma-separated or list values (bare
   `host:port` defaults to `http://`).  `exit_file` (`III_EXITS_FILE`) adds one
-  or more HTTP proxy URLs per line (`#` comments allowed) and is re-read on
-  every route plan, so proxies can be rotated or appended without restarting.
-  Exits must be HTTP proxies (for example Psiphon HTTP endpoints or a local
-  SOCKS→HTTP bridge): the direct transport uses `urllib`'s HTTP proxy/CONNECT
-  support, and the legacy CLI rejects SOCKS (`UnsupportedProxyProtocol`).
+  or more proxy URLs per line (`#` comments allowed, comma lists accepted) and
+  is re-read on every route plan, so proxies can be rotated or appended without
+  restarting.  The `direct` transport accepts `http://` (absolute-form HTTP and
+  CONNECT tunnels for HTTPS) and `socks5://` / `socks5h://` / `socks4://` /
+  `socks4a://` proxies natively.  When `transport` is `direct`, local WARP
+  wireproxy slots are discovered automatically from `warp/*.conf`
+  (`[socks5] BindAddress = ...`, `0.0.0.0` mapped to `127.0.0.1`) and appended
+  to the exit list; disable with `include_warp: false` (`III_INCLUDE_WARP=0`).
+  `transport: "cli"` still excludes SOCKS/WARP exits because the legacy
+  `opencode-cli.exe` lane rejects SOCKS (`UnsupportedProxyProtocol`) and needs
+  HTTP proxies.
+* **WARP route rotation on 429.** On quota/limit failures for a rotatable
+  route, the `direct` transport runs the rotation script for that route's port
+  (`rotate_on_limit`, default on; `III_ROTATE_ON_LIMIT=0` disables).  The
+  script defaults to `warp/rotate.ps1` (also `$GRETONG_HOME/rotate.ps1`) or
+  `rotate_script` (`III_ROTATE_SCRIPT` / `GRETONG_ROTATE_SCRIPT`); PowerShell
+  scripts receive `-PortArg <port>`, `.py` scripts receive `<port>` as
+  `argv[1]`, other scripts receive `<port>` as `argv[1]`.  With the default
+  WARP script only ports present in `warp/*.conf` are rotated; a custom script
+  may rotate any configured proxy port.  A script exit code of `0` clears that
+  route's cooldown and retries it immediately in the same request; failures or
+  timeouts (`rotate_timeout_s`, default 90 s) keep the cooldown and fall through
+  to the remaining routes and the normal aggregate `429`.  Rotation is
+  throttled globally and per route (`rotate_min_interval_s`, default 20 s) and
+  capped per request (`rotate_max_per_request`, default 2).  When every route is
+  cooling, a new request first tries one rotation so a fresh WARP egress can
+  restore service.  `gretong iii set` accepts `include_warp`, `rotate_on_limit`,
+  `rotate_script`, `rotate_timeout_s`, `rotate_min_interval_s` and
+  `rotate_max_per_request`; environment overrides are `III_INCLUDE_WARP`,
+  `III_ROTATE_ON_LIMIT`, `III_ROTATE_SCRIPT`, `III_ROTATE_TIMEOUT`,
+  `III_ROTATE_MIN_INTERVAL`, `III_ROTATE_MAX_PER_REQUEST` and
+  `GRETONG_ROTATE_SCRIPT`.  Rotation is best-effort: it changes the egress IP,
+  but shared WARP IPs can already be rate-limited and the upstream free bucket
+  still resets at `00:00 UTC` (`07:00` WIB).  `/health` exposes a `rotation`
+  block and engine stats include `rotations` and `rotation_failures`.
 * **Gateway fallback.** `iii_fallback_models` in `store/config.json`
   (`GRETONG_III_FALLBACK`, comma-separated) lists Workers AI `@grt/...` models
   that `Gateway.execute` tries automatically when every III attempt fails
@@ -343,7 +379,8 @@ model must be a non-III `@grt/...` model (for example a Workers AI offer); the
 relay rewrites `model` and forwards both JSON and SSE streaming responses.  If
 the fallback is not configured or also fails, the relay answers with the
 original `429`/`503` payload and `Retry-After`.  `/health` reports `max_queue`,
-`queue`, `limit_cooldown_s` and `fallback` state (including `first`).
+`queue`, `limit_cooldown_s`, the `rotation` configuration and `fallback` state
+(including `first`).
 
 **Workers-first mode for remote clients.** The default relay now serves III
 through the stateless `direct` transport, so prompts from another device or
@@ -433,11 +470,14 @@ route.  When every route is cooling, requests fail fast with `429` +
 retrying exhausted routes.
 
 Real capacity for high traffic requires either many distinct egress IPs (HTTP
-proxies in `exits` / `exit_file`) or a fallback lane outside the III per-IP
-quota (Workers AI via `iii_fallback_models`, or the relay's
-`fallback_base_url`).  A single exhausted egress IP cannot be fixed by raising
-`max_parallel` or timeouts; new proxies must be reachable over HTTP because the
-CLI rejects SOCKS.
+proxies and/or WARP SOCKS5 slots in `exits` / `exit_file` / `warp/*.conf`) or a
+fallback lane outside the III per-IP quota (Workers AI via
+`iii_fallback_models`, or the relay's `fallback_base_url`).  A single exhausted
+egress IP cannot be fixed by raising `max_parallel` or timeouts.  The `direct`
+transport can use SOCKS5 WARP slots and rotate them on `429` as described
+above, but rotation is best-effort: shared WARP IPs may already be exhausted,
+and the legacy `cli` lane still requires HTTP proxies because the CLI rejects
+SOCKS.
 
 `C:\opencode\relay.py` is now a thin launcher for this module: the service
 command (`python C:\opencode\relay.py --port 30200`) is unchanged, and the

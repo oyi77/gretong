@@ -238,7 +238,32 @@ class Upstream:
         finally:
             if not handed_off:
                 await session.close()
+        # If nothing is available because every remaining account is parked
+        # (quota/rate-limit cooldown), surface that as 429 with the shortest
+        # remaining wait instead of a generic 503.
+        if last.failure.status not in (400, 404, 422):
+            wait = self._pool_wait()
+            if wait is not None:
+                last = UpstreamError(UpstreamFailure(
+                    429,
+                    "all pooled accounts are cooling down",
+                    retryable=True,
+                    park_seconds=wait,
+                ))
         raise last
+
+    def _pool_wait(self) -> float | None:
+        """Shortest remaining park window when zero accounts are available."""
+        now = time.time()
+        accounts = self.pool.accounts()
+        if any(a.available(now) for a in accounts):
+            return None
+        waits = [
+            a.until - now
+            for a in accounts
+            if a.state == "parked" and a.until and a.until > now
+        ]
+        return min(waits) if waits else None
 
     def _apply_failure(self, failure: UpstreamFailure) -> None:
         if not failure.account_id:

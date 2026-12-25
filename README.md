@@ -210,6 +210,15 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
   both JSON and streaming requests and to `/v1/messages`; when it is not
   configured the gateway returns `429`/`503` with `Retry-After` and the
   structured quota reason instead of the old opaque 503.
+* **Reverse fallback (Workers to III).** `workers_fallback_model` in
+  `store/config.json` (`GRETONG_WORKERS_FALLBACK`, for example
+  `@grt/iii/deepseek-v4.1-flash-free`) is tried when a Workers AI `@grt/...`
+  request fails because the account pool is empty, burned out, or cooling
+  down.  Both lanes can therefore carry each other's traffic.  When no
+  Workers account is available but parked accounts are still cooling,
+  `Upstream` reports the remaining wait and the gateway answers `429` +
+  `Retry-After` instead of a bare `503`.  The field is omitted from
+  `config.json` when empty.
 * **Gateway integration.** `GET /v1/models` lists the live `@grt/iii/<id>`
   models, `POST /v1/chat/completions` (stream and JSON) and
   `POST /v1/messages` work, combos can mix Workers AI and III members, and
@@ -296,12 +305,52 @@ gretong-py iii set fallback_model @grt/qwen3.8-27b
 ```
 
 Environment overrides: `III_FALLBACK_URL`, `III_FALLBACK_MODEL`,
-`III_FALLBACK_TOKEN`, `III_FALLBACK_TIMEOUT` (default 120 s).  The fallback
+`III_FALLBACK_TOKEN`, `III_FALLBACK_TIMEOUT` (default 120 s) and
+`III_FALLBACK_FIRST` (`fallback_first` in `store/iii.json`).  The fallback
 model must be a non-III `@grt/...` model (for example a Workers AI offer); the
 relay rewrites `model` and forwards both JSON and SSE streaming responses.  If
 the fallback is not configured or also fails, the relay answers with the
 original `429`/`503` payload and `Retry-After`.  `/health` reports `max_queue`,
-`queue`, `limit_cooldown_s` and `fallback` state.
+`queue`, `limit_cooldown_s` and `fallback` state (including `first`).
+
+**Workers-first mode for remote clients.** By default the relay runs the local
+`opencode-cli` first and only uses the fallback gateway when III quota is
+exhausted.  That CLI is an agent rooted at `store/iii.json`'s `work` directory
+(for example `C:\opencode\work`) with `--auto`; prompts coming from another
+device or machine can therefore be answered with that local workspace's
+context.  Set `fallback_first` to route to the Workers AI gateway first and
+keep the CLI only as a secondary lane when the Workers pool is unavailable:
+
+```bash
+gretong-py iii set fallback_first true
+# equivalently: set III_FALLBACK_FIRST=1 for the relay process
+```
+
+`fallback_first` is ignored unless both `fallback_base_url` and
+`fallback_model` are configured.  It applies to `/v1/chat/completions` JSON
+and streaming requests.
+
+**LAN access.** The relay binds to `127.0.0.1` by default.  To serve other
+devices on the LAN or a Tailscale network, start it with `--host 0.0.0.0`
+(or `III_RELAY_HOST=0.0.0.0`) and always set `III_RELAY_TOKEN` / `relay_token`
+so `/v1/*` requires `Authorization: Bearer <token>`.  `/health` remains
+public.  The shared `store/iii.json` is re-read per request, so setting
+`fallback_first` does not require restarting a running relay.  Keep relay and
+gateway processes supervised (NSSM service or a logon scheduled task) so they
+come back after a reboot or crash.
+
+For example, on Windows a second relay can listen on `0.0.0.0:30201` with
+`III_RELAY_HOST=0.0.0.0`, `III_FALLBACK_FIRST=1` and a token read from
+`store/relay-lan.token`.  Point 9Router's "III Relay" provider at
+`http://127.0.0.1:30201/v1` and use that token as its API key; 9Router itself
+listens on all interfaces, so other devices can call
+`http://<LAN-IP>:30138/v1` with a 9Router key, or call the relay directly at
+`http://<LAN-IP>:30201/v1` with the relay token.  The gateway stays on
+`127.0.0.1` and should not be exposed without its own protection.
+`scripts/gretong-guard.ps1` is a user-level keeper for the gateway and the LAN
+relay; register it as a scheduled task at logon and every five minutes (no
+admin rights required).  The guard only checks whether ports are listening, so
+a hung process that still holds its port needs a manual restart.
 
 **9Router combo sync.** The relay can synchronise 9Router's combo to the live
 catalog:
@@ -475,7 +524,9 @@ outside the gretong home; `sync-nine-router` writes timestamped
 | `III_EXITS_FILE` | path to a file with one HTTP proxy URL per line, merged with `exits` and re-read per request |
 | `III_PERSIST_STATE` | set `0` to disable `store/iii-cooldowns.json` persistence |
 | `III_FALLBACK_URL`, `III_FALLBACK_MODEL`, `III_FALLBACK_TOKEN`, `III_FALLBACK_TIMEOUT` | relay fallback gateway settings when III routes are cooling/exhausted |
+| `III_FALLBACK_FIRST` | relay tries the fallback gateway before the local CLI (Workers-first mode) |
 | `GRETONG_III_FALLBACK` | comma-separated Workers AI `@grt/...` models the gateway tries when III fails |
+| `GRETONG_WORKERS_FALLBACK` | III model (`@grt/iii/<id>`) the gateway tries when a Workers AI request fails and the pool is unavailable |
 | `III_MODELS_URL` | model feed for the dynamic catalog |
 | `III_MODELS_TTL` | catalog freshness in seconds (default `1800`) |
 | `III_DIRECT_FIRST` | set `0` to try exits before direct |
@@ -492,7 +543,7 @@ Settings in `store/iii.json` (written by `gretong iii set KEY VALUE`):
 `enabled`, `cli`, `profile`, `work`, `exits`, `exit_file`, `timeout_s`,
 `max_parallel`, `max_queue`, `queue_timeout_s`, `limit_cooldown_s`,
 `persist_state`, `fallback_base_url`, `fallback_model`, `fallback_token`,
-`fallback_timeout_s`, `direct_first`, `direct_cooldown_s`, `exit_cooldown_s`,
+`fallback_timeout_s`, `fallback_first`, `direct_first`, `direct_cooldown_s`, `exit_cooldown_s`,
 `models_url`, `models_ttl_s`, `verify_cli_models`, `cli_probe_timeout_s`,
 `default_model`, `pinned_models`, `exclude_models`, `strict_models`,
 `relay_token`, `monitor_interval_s`, `sync_nine_router`, `nine_router_db`,
@@ -500,8 +551,9 @@ Settings in `store/iii.json` (written by `gretong iii set KEY VALUE`):
 file.
 
 `store/config.json` optionally carries `iii_fallback_models` (a list of
-non-III `@grt/...` model names) for gateway fallback; it is omitted when empty
-so the default file shape is unchanged.
+non-III `@grt/...` model names) for gateway fallback and
+`workers_fallback_model` (one III `@grt/iii/<id>` name) for reverse fallback;
+both are omitted when empty so the default file shape is unchanged.
 
 ## Vault format
 

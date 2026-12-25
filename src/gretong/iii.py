@@ -230,6 +230,10 @@ class IiiConfig:
     fallback_model: str = ""
     fallback_token: str = ""
     fallback_timeout_s: float = 120.0
+    # Relay-only: try the fallback gateway FIRST (Workers AI pool) and use the
+    # local opencode CLI only when that lane fails.  Keeps remote/9Router
+    # traffic off the agentic CLI workspace on this host.
+    fallback_first: bool = False
     models_url: str = DEFAULT_MODELS_URL
     models_ttl_s: float = 1800.0
     # The opencode /models feed is authoritative by default.  Set this to True
@@ -285,7 +289,7 @@ class IiiConfig:
                     setattr(cfg, key, caster(raw[key]))
                 except (TypeError, ValueError):
                     pass
-        for key in ("direct_first", "verify_cli_models", "strict_models", "sync_nine_router", "persist_state"):
+        for key in ("direct_first", "verify_cli_models", "strict_models", "sync_nine_router", "persist_state", "fallback_first"):
             if key in raw:
                 setattr(cfg, key, bool(raw[key]))
         for key in (
@@ -354,6 +358,7 @@ class IiiConfig:
             ("verify_cli_models", "III_VERIFY_CLI_MODELS"),
             ("strict_models", "III_STRICT_MODELS"),
             ("sync_nine_router", "III_SYNC_NINE_ROUTER"),
+            ("fallback_first", "III_FALLBACK_FIRST"),
         ):
             parsed = _bool_env(env_name)
             if parsed is not None:
@@ -427,6 +432,7 @@ class IiiConfig:
             "fallback_model": self.fallback_model,
             "fallback_token": self.fallback_token,
             "fallback_timeout_s": self.fallback_timeout_s,
+            "fallback_first": self.fallback_first,
             "models_url": self.models_url,
             "models_ttl_s": self.models_ttl_s,
             "verify_cli_models": self.verify_cli_models,

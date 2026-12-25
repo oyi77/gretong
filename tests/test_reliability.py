@@ -35,7 +35,8 @@ from gretong.iii import (  # noqa: E402
 from gretong.paths import ensure_home  # noqa: E402
 from gretong.relay import RelayServer, fallback_endpoint  # noqa: E402
 from gretong.server import Gateway, GatewayError, create_app  # noqa: E402
-from gretong.upstream import Completion  # noqa: E402
+from gretong.upstream import Completion, Upstream, UpstreamError, UpstreamFailure  # noqa: E402
+from gretong.vault import Account, Pool  # noqa: E402
 
 BIG = "big-pickle"
 LIMIT_META = (
@@ -43,11 +44,11 @@ LIMIT_META = (
     "retry_after_ms=4200000;kind=provider.free-limit]"
 )
 _ENV_KEYS = (
-    "GRETONG_III_FALLBACK", "III_DISABLED", "III_CLI", "III_PROFILE", "III_WORK",
+    "GRETONG_III_FALLBACK", "GRETONG_WORKERS_FALLBACK", "III_DISABLED", "III_CLI", "III_PROFILE", "III_WORK",
     "III_EXITS", "III_TIMEOUT", "III_MAX_PARALLEL", "III_EXITS_FILE",
     "III_MAX_QUEUE", "III_QUEUE_TIMEOUT", "III_LIMIT_COOLDOWN", "III_PERSIST_STATE",
     "III_DIRECT_FIRST", "III_STRICT_MODELS", "III_VERIFY_CLI_MODELS",
-    "III_FALLBACK_URL", "III_FALLBACK_MODEL", "III_FALLBACK_TOKEN",
+    "III_FALLBACK_URL", "III_FALLBACK_MODEL", "III_FALLBACK_TOKEN", "III_FALLBACK_FIRST",
 )
 
 
@@ -386,6 +387,37 @@ class RelayFallbackTests(ReliabilityBase, unittest.TestCase):
         finally:
             self._stop(server, thread)
 
+    def test_fallback_first_prefers_gateway_then_engine(self) -> None:
+        self.cfg.fallback_first = True
+        server, thread, port = self._start(lambda proxy, model: [("text", "cli-ok")])
+        base = f"http://127.0.0.1:{port}"
+        try:
+            engine = server.runtime.engine
+            status, _headers, body = self._http(base + "/v1/chat/completions", {
+                "model": BIG, "messages": [{"role": "user", "content": "hi"}],
+            })
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["choices"][0]["message"]["content"], "fallback-ok")
+            self.assertEqual(engine.stats.get("requests", 0), 0)
+
+            status, _headers, body = self._http(base + "/v1/chat/completions", {
+                "model": BIG, "messages": [{"role": "user", "content": "hi"}], "stream": True,
+            })
+            self.assertEqual(status, 200)
+            self.assertIn("fallback-stream", body.decode("utf-8"))
+            self.assertEqual(engine.stats.get("requests", 0), 0)
+
+            # When the gateway lane is down the request falls through to III.
+            self.cfg.fallback_base_url = "http://127.0.0.1:1/v1"
+            status, _headers, body = self._http(base + "/v1/chat/completions", {
+                "model": BIG, "messages": [{"role": "user", "content": "hi"}],
+            })
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["choices"][0]["message"]["content"], "cli-ok")
+            self.assertEqual(engine.stats.get("requests", 0), 1)
+        finally:
+            self._stop(server, thread)
+
     def test_retry_after_header_when_no_fallback_configured(self) -> None:
         self.cfg.fallback_base_url = ""
         server, thread, port = self._start(
@@ -477,6 +509,59 @@ class GatewayFallbackTests(ReliabilityBase, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(body["error"]["code"], "rate_limit_exceeded")
         finally:
             await client.close()
+
+    async def test_workers_failure_falls_back_to_iii_and_429_retry(self) -> None:
+        cfg = Config(farming_enabled=False, workers_fallback_model="@grt/iii/big-pickle")
+        cfg.save()
+        Catalog().seed()
+        iii_cfg = IiiConfig(
+            enabled=True, exits=[], verify_cli_models=False, timeout_s=30,
+            cli=str(self.home / "fake-cli.exe"), persist_state=False,
+        )
+        (self.home / "fake-cli.exe").write_text("x", encoding="utf-8")
+        iii_cfg.save()
+        catalog = self._catalog(iii_cfg)
+        engine = IiiEngine(
+            catalog, config_loader=lambda: iii_cfg,
+            attempt_fn=fake_attempt(lambda proxy, model: [("text", "iii-fb")]),
+        )
+        runtime = IiiRuntime(catalog=catalog, engine=engine)
+        gw = Gateway(cfg, runtime)
+
+        async def workers_down(payload, names, stream=False):
+            raise UpstreamError(UpstreamFailure(503, "no account in the pool is available right now"))
+
+        gw.upstream.complete = workers_down  # type: ignore[method-assign]
+        result = await gw.execute("@grt/qwen3.8-27b", {"messages": [{"role": "user", "content": "hi"}]}, stream=False)
+        self.assertEqual(result.data["choices"][0]["message"]["content"], "iii-fb")
+
+        async def workers_limited(payload, names, stream=False):
+            raise UpstreamError(UpstreamFailure(429, "rate limited", retryable=True, park_seconds=42.0))
+
+        cfg.workers_fallback_model = ""
+        cfg.save()
+        gw2 = Gateway(cfg, runtime)
+        gw2.upstream.complete = workers_limited  # type: ignore[method-assign]
+        with self.assertRaises(GatewayError) as ctx:
+            await gw2.execute("@grt/qwen3.8-27b", {"messages": []}, stream=False)
+        self.assertEqual(ctx.exception.status, 429)
+        self.assertAlmostEqual(float(ctx.exception.retry_after_s or 0), 42.0, places=1)
+
+    async def test_all_parked_pool_reports_429_with_wait(self) -> None:
+        Catalog().seed()
+        pool = Pool()
+        pool.add(Account(
+            id="parked-1", email="a@b.c", password="x", api_token="tok",
+            account_id="acct", state="parked", until=time.time() + 90.0,
+        ))
+        upstream = Upstream(pool, Catalog())
+        with self.assertRaises(UpstreamError) as ctx:
+            await upstream.complete(
+                {"messages": [{"role": "user", "content": "hi"}]},
+                ["@grt/qwen3.8-27b"],
+            )
+        self.assertEqual(ctx.exception.failure.status, 429)
+        self.assertTrue(80.0 <= float(ctx.exception.failure.park_seconds or 0) <= 91.0)
 
 
 def load_tests(loader, tests, pattern):  # noqa: ANN001

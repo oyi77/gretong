@@ -48,6 +48,9 @@ class Config:
     models: list[str] = field(default_factory=list)
     combos: list[Combo] = field(default_factory=list)
     iii_fallback_models: list[str] = field(default_factory=list)
+    # Reverse lane: an III model the gateway tries when a Workers AI request
+    # fails because the account pool is empty or cooling down.
+    workers_fallback_model: str = ""
 
     @classmethod
     def path(cls) -> Path:
@@ -77,6 +80,10 @@ class Config:
         env_fallback = os.environ.get("GRETONG_III_FALLBACK")
         if env_fallback is not None:
             fallback = [part.strip() for part in env_fallback.split(",") if part.strip()]
+        workers_fallback = str(raw.get("workers_fallback_model") or "").strip()
+        env_workers_fallback = os.environ.get("GRETONG_WORKERS_FALLBACK")
+        if env_workers_fallback is not None:
+            workers_fallback = env_workers_fallback.strip()
         cfg = cls(
             port=int(raw.get("port", 20218) or 20218),
             farming_enabled=bool(raw.get("farming_enabled", True)),
@@ -86,6 +93,7 @@ class Config:
             models=[str(m) for m in raw.get("models", []) or []],
             combos=combos,
             iii_fallback_models=fallback,
+            workers_fallback_model=workers_fallback,
         )
         return cfg
 
@@ -102,6 +110,8 @@ class Config:
         # Keep the on-disk shape unchanged for installs that do not use it.
         if self.iii_fallback_models:
             out["iii_fallback_models"] = list(self.iii_fallback_models)
+        if self.workers_fallback_model:
+            out["workers_fallback_model"] = self.workers_fallback_model
         return out
 
     def save(self) -> None:

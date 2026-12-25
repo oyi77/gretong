@@ -169,17 +169,35 @@ class Gateway:
             out.append(name)
         return out
 
+    def _workers_fallback(self, cfg: Config) -> str:
+        """Validated III model tried when a Workers AI request fails."""
+        raw = str(cfg.workers_fallback_model or "").strip()
+        if not raw or not self.iii.enabled():
+            return ""
+        if not is_iii_model(raw):
+            raw = "iii/" + raw
+        model_id = self.iii.catalog.resolve_id(raw)
+        return canonical_iii(model_id) if model_id else ""
+
     async def execute(self, model: str, payload: dict[str, Any], stream: bool) -> Completion:
         cfg = self.config()
         names = self._resolve_names(model, cfg)
         if not names:
             raise GatewayError(503, ERROR_ALL_LANES)
         candidates = list(names)
-        if any(is_iii_model(name) for name in names):
+        had_iii = any(is_iii_model(name) for name in names)
+        if had_iii:
             for fallback in self._fallback_names(cfg):
                 if fallback not in candidates:
                     candidates.append(fallback)
+        else:
+            # Reverse lane: Workers AI requests fall back to an III model when
+            # the account pool is empty/cooling, so either lane can carry traffic.
+            workers_fallback = self._workers_fallback(cfg)
+            if workers_fallback and workers_fallback not in candidates:
+                candidates.append(workers_fallback)
         last: Exception | None = None
+        last_workers: UpstreamError | None = None
         for name in candidates:
             if is_iii_model(name):
                 if not self.iii.enabled():
@@ -203,20 +221,40 @@ class Gateway:
                 return result
             except UpstreamError as exc:
                 last = exc
+                last_workers = exc
                 continue
         if isinstance(last, IiiError):
             status, code, kind, message, retry_after = classify_iii_error(last)
+            # If the reverse Workers->III fallback failed without a limit but the
+            # Workers lane itself was rate limited, keep its 429 + Retry-After.
+            if status == 429 or last_workers is None or last_workers.failure.status != 429:
+                raise GatewayError(
+                    status,
+                    {
+                        "error": {
+                            "type": kind,
+                            "code": code,
+                            "message": message,
+                            "detail": str(last)[:500],
+                        }
+                    },
+                    retry_after_s=retry_after,
+                )
+        if isinstance(last, UpstreamError) and last.failure.status == 429:
+            last_workers = last
+        if last_workers is not None and last_workers.failure.status == 429:
+            failure = last_workers.failure
             raise GatewayError(
-                status,
+                429,
                 {
                     "error": {
-                        "type": kind,
-                        "code": code,
-                        "message": message,
-                        "detail": str(last)[:500],
+                        "type": "rate_limit_error",
+                        "code": "rate_limit_exceeded",
+                        "message": "the Workers AI pool is cooling down; retry after the upstream window",
+                        "detail": str(last_workers)[:500],
                     }
                 },
-                retry_after_s=retry_after,
+                retry_after_s=failure.park_seconds,
             )
         raise GatewayError(503, ERROR_ALL_LANES)
 

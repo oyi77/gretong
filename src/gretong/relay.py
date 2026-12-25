@@ -458,6 +458,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                 "limit_cooldown_s": health.get("limit_cooldown_s"),
                 "fallback": {
                     "enabled": bool((cfg.fallback_base_url or "").strip() and (cfg.fallback_model or "").strip()),
+                    "first": bool(cfg.fallback_first),
                     "model": cfg.fallback_model,
                     "url": cfg.fallback_base_url,
                 },
@@ -545,11 +546,16 @@ class RelayHandler(BaseHTTPRequestHandler):
         srv = self.server
         cfg = srv.runtime.catalog.config_loader()
         requested = body.get("model")
-        if not srv.runtime.catalog.models():
+        fallback_ready = bool((cfg.fallback_base_url or "").strip() and (cfg.fallback_model or "").strip())
+        prefer_fallback = bool(cfg.fallback_first and fallback_ready)
+        if not srv.runtime.catalog.models() and not prefer_fallback:
             self._json(503, {"error": {"message": "no III models are available", "type": "service_unavailable", "code": "iii_no_models"}})
             return
-        model_id, mapping = resolve_relay_model(srv.runtime.catalog, cfg, requested)
-        if not model_id:
+        model_id: str | None = None
+        mapping = "empty"
+        if srv.runtime.catalog.models():
+            model_id, mapping = resolve_relay_model(srv.runtime.catalog, cfg, requested)
+        if not model_id and not prefer_fallback:
             self._json(404, {
                 "error": {
                     "message": f"model {requested or '(default)'} is not available",
@@ -561,7 +567,26 @@ class RelayHandler(BaseHTTPRequestHandler):
 
         payload = prepare_payload(body)
         stream = bool(body.get("stream"))
-        log(f"chat model={requested!r} -> {model_id} ({mapping}) stream={stream}")
+        log_model = model_id or cfg.fallback_model
+        log(f"chat model={requested!r} -> {log_model} ({mapping}) stream={stream}")
+
+        # Workers-first mode: serve from the sibling gateway (Workers AI pool)
+        # before touching the local opencode CLI, so remote clients never get
+        # the CLI's local agent/workspace behaviour unless the pool is down.
+        tried_fallback = False
+        if prefer_fallback:
+            tried_fallback = True
+            if self._relay_fallback(None, payload, cfg, stream):
+                return
+        if not model_id:
+            self._json(503, {
+                "error": {
+                    "message": "no route is currently available",
+                    "type": "service_unavailable",
+                    "code": "iii_no_models",
+                }
+            })
+            return
         try:
             if stream:
                 self._chat_stream(model_id, payload, cfg)
@@ -570,7 +595,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
             return
         except IiiError as exc:
-            if self._relay_fallback(exc, payload, cfg, stream):
+            if not tried_fallback and self._relay_fallback(exc, payload, cfg, stream):
                 return
             self._complete_error(exc, model_id)
         except Exception as exc:  # pragma: no cover - defensive
@@ -583,18 +608,21 @@ class RelayHandler(BaseHTTPRequestHandler):
         log(f"  failed model={model_id} status={status} detail={detail}")
         self._json(status, payload, headers=relay_retry_headers(exc))
 
-    def _relay_fallback(self, exc: IiiError, payload: dict[str, Any], cfg: IiiConfig, stream: bool) -> bool:
-        """Forward to a sibling gateway when III itself is exhausted/busy.
+    def _relay_fallback(self, exc: IiiError | None, payload: dict[str, Any], cfg: IiiConfig, stream: bool) -> bool:
+        """Forward to a sibling gateway (Workers AI / combos).
 
-        Stdlib-only (urllib) so the relay still runs without aiohttp.
+        Called either first (``fallback_first``, ``exc`` is ``None``) or after
+        III quota/availability errors.  Stdlib-only (urllib) so the relay still
+        runs without aiohttp.
         """
         base = (cfg.fallback_base_url or "").strip()
         model = (cfg.fallback_model or "").strip()
         if not base or not model:
             return False
-        status_original, _ = error_payload(exc)
-        if status_original not in (429, 503):
-            return False
+        if exc is not None:
+            status_original, _ = error_payload(exc)
+            if status_original not in (429, 503):
+                return False
         url = fallback_endpoint(base)
         body = dict(payload)
         body["model"] = model
@@ -611,7 +639,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         request = urllib.request.Request(url, data=data, headers=headers, method="POST")
         timeout = float(cfg.fallback_timeout_s or 120.0)
         started = time.time()
-        reason = str(exc).replace("\n", " ")[:120]
+        reason = "fallback_first" if exc is None else str(exc).replace("\n", " ")[:120]
         log(f"  fallback model={model} url={url} stream={stream} reason={reason}")
         if stream:
             try:

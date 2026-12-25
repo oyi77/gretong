@@ -43,7 +43,7 @@ from urllib.parse import urlsplit
 
 from . import __version__
 from .config import PASSTHROUGH_HEADER, PASSTHROUGH_VALUE, Config
-from .iii import IiiCatalog, IiiConfig, IiiEngine, IiiError, IiiRuntime, classify_iii_error
+from .iii import IiiCatalog, IiiConfig, IiiEngine, IiiError, IiiRuntime, classify_iii_error, effective_exits
 from .paths import ensure_home, logs_dir
 
 MAX_BODY = 32 * 1024 * 1024
@@ -961,7 +961,7 @@ def serve(
         auth = " auth=on" if (cfg.relay_token or "").strip() else " auth=off"
         log(
             f"gretong-iii-relay {__version__} on http://{host}:{int(port)}  "
-            f"cli={cfg.cli}  exits={cfg.exits}  parallel={cfg.max_parallel}{auth}"
+            f"cli={cfg.cli}  exits={effective_exits(cfg)}  parallel={cfg.max_parallel}{auth}"
         )
         log(
             f"catalog: {len(runtime.catalog.models())} live model(s) "

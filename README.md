@@ -275,6 +275,19 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
   but shared WARP IPs can already be rate-limited and the upstream free bucket
   still resets at `00:00 UTC` (`07:00` WIB).  `/health` exposes a `rotation`
   block and engine stats include `rotations` and `rotation_failures`.
+  The repository ships the matching WARP helper scripts in `scripts/warp/`
+  (`warp-common.ps1`, `rotate.ps1`, `topup.ps1`, `up.ps1`) and `install.ps1`
+  copies them into `$GRETONG_HOME/warp` (or `~/.gretong/warp`).  `up.ps1`
+  provisions the local slots through `topup.ps1` (downloading the official
+  `wireproxy` v1.1.3 Windows binary if `wireproxy.exe` is missing) and
+  `topup.ps1` rewrites `proxies.txt` with the live `socks5h://` ports.  A slot
+  counts as live only when the process recorded in `proxy-N.pid` actually owns
+  its listening port, so a dead tunnel pinned by an unkillable leftover
+  listener is rebuilt on a fresh port.  The rotation script restarts the
+  tunnel, rotates keys, and on the third hop registers a fresh WARP device;
+  if the old listener cannot be stopped it moves the slot to a new free port,
+  rewrites `proxy-N.conf`, and the engine follows the new port as described
+  above.  Rotations are serialized across processes sharing the home dir.
 * **Gateway fallback.** `iii_fallback_models` in `store/config.json`
   (`GRETONG_III_FALLBACK`, comma-separated) lists Workers AI `@grt/...` models
   that `Gateway.execute` tries automatically when every III attempt fails
@@ -409,7 +422,10 @@ gretong-py iii set fallback_first true
 
 `fallback_first` is ignored unless both `fallback_base_url` and
 `fallback_model` are configured.  It applies to `/v1/chat/completions` JSON
-and streaming requests.
+and streaming requests.  Because the Workers pool can answer transiently with
+`429` while another account is cooling or rotating, if the first fallback
+attempt fails and the direct III lane also ends in a `429`/`503`, the relay
+retries the fallback gateway once before returning the error.
 
 **LAN access.** The relay binds to `127.0.0.1` by default.  To serve other
 devices on the LAN or a Tailscale network, start it with `--host 0.0.0.0`
@@ -554,7 +570,7 @@ Home defaults to `~/.gretong`; override with `GRETONG_HOME`.
 ├── update.json            {"latest":"1.0.3"} release cache
 ├── proxies.txt            one proxy URL per line (http:// or socks5://)
 ├── rotate.ps1 / rotate.sh optional WARP rotation script
-├── warp/                  wireproxy *.conf SOCKS5 slots
+├── warp/                  wireproxy *.conf SOCKS5 slots + helper scripts (rotate/topup/up)
 ├── browser/slot-0/        legacy production profile (not used by new farmer runs)
 │                          per-run profiles are temporary browser/slot-N-<hex>/ dirs
 ├── store/

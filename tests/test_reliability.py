@@ -1030,6 +1030,68 @@ class DirectTransportTests(ReliabilityBase, unittest.IsolatedAsyncioTestCase):
             thread.join(timeout=5)
             relay.stop_loop()
 
+    async def test_relay_retries_fallback_after_direct_limit(self) -> None:
+        # Workers-first mode: a transient 429 from the gateway fallback should
+        # not turn into a client 429 when the direct lane is also limited.
+        state = {"fallback_calls": 0}
+
+        def respond(handler: BaseHTTPRequestHandler, body: dict[str, Any], requests: list[Any]) -> None:
+            state["fallback_calls"] += 1
+            if state["fallback_calls"] == 1:
+                _send_json(handler, 429, {
+                    "error": {"message": "pool busy", "type": "rate_limit_error", "code": "rate_limit_exceeded"},
+                })
+                return
+            _send_json(handler, 200, {
+                "id": "fb-retry", "object": "chat.completion", "model": body.get("model"),
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "gateway-retry-ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            })
+
+        base, requests = self._mock(respond)
+        cfg = Config(farming_enabled=False)
+        cfg.save()
+        iii_cfg = IiiConfig(
+            enabled=True, exits=[], timeout_s=5,
+            persist_state=False, models_url=base + "/v1/models",
+            fallback_first=True, fallback_base_url=base + "/v1",
+            fallback_model="@grt/qwen3.8-27b",
+        )
+        iii_cfg.save()
+        catalog = self._catalog(iii_cfg)
+        engine = IiiEngine(
+            catalog, config_loader=lambda: iii_cfg,
+            attempt_fn=fake_attempt(lambda proxy, model: [("error", LIMIT_META)]),
+        )
+        relay = RelayServer(("127.0.0.1", 0), IiiRuntime(catalog=catalog, engine=engine))
+        relay.start_loop()
+        thread = threading.Thread(target=relay.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        relay_base = f"http://127.0.0.1:{relay.server_address[1]}"
+        try:
+            import urllib.request
+
+            body = json.dumps({
+                "model": BIG, "messages": [{"role": "user", "content": "retry fallback"}],
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                relay_base + "/v1/chat/completions", data=body,
+                headers={"Content-Type": "application/json"},
+            )
+            status, raw = await asyncio.to_thread(
+                lambda: (lambda resp: (resp.status, resp.read()))(urllib.request.urlopen(req, timeout=15))
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(raw)["choices"][0]["message"]["content"], "gateway-retry-ok")
+            self.assertEqual(state["fallback_calls"], 2)
+            self.assertEqual(engine.stats.get("requests", 0), 1)
+            self.assertEqual(len(requests), 2)
+        finally:
+            relay.shutdown()
+            relay.server_close()
+            thread.join(timeout=5)
+            relay.stop_loop()
+
 
 def _recv_exact_sock(sock: socket.socket, size: int) -> bytes:
     buf = bytearray()

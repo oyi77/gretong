@@ -274,6 +274,34 @@ class LoggingTests(_EnvCase):
         relay_module.setup_file_logging()
         self.assertEqual(len(logger.handlers), 1)
 
+    def test_rotating_handler_survives_locked_log_rename(self) -> None:
+        # Two relay processes can share logs/relay.log; on Windows the rename
+        # then raises PermissionError.  Logging must keep appending instead of
+        # dumping a traceback to stderr on every record.
+        relay_module.setup_file_logging()
+        relay_module.log("before-lock-rename")
+        logger = relay_module._FILE_LOGGER
+        assert logger is not None
+        handler = logger.handlers[0]
+        handler.flush()
+        path = self.home / "logs" / "relay.log"
+        self.assertGreater(path.stat().st_size, 0)
+        original = os.rename
+
+        def deny(src: str, dst: str) -> None:
+            raise PermissionError(32, "file is in use", src, None, dst)
+
+        os.rename = deny  # type: ignore[assignment]
+        try:
+            handler.doRollover()
+            relay_module.log("after-lock-rename")
+        finally:
+            os.rename = original
+            handler.flush()
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("before-lock-rename", text)
+        self.assertIn("after-lock-rename", text)
+
 
 def _http(url: str, payload: dict | None = None, headers: dict[str, str] | None = None, timeout: float = 20.0):
     data = None if payload is None else json.dumps(payload).encode("utf-8")

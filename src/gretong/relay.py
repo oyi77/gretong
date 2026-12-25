@@ -50,6 +50,26 @@ MAX_BODY = 32 * 1024 * 1024
 _FILE_LOGGER: logging.Logger | None = None
 
 
+class _TolerantRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    """Rotate when possible, keep appending when another process pins the file.
+
+    Several relay/gateway processes can share ``logs/relay.log``.  On Windows,
+    renaming a log held open by another process raises ``PermissionError``;
+    swallowing that keeps logging alive instead of printing a traceback to
+    stderr for every record after the size threshold is reached.
+    """
+
+    def doRollover(self) -> None:
+        try:
+            super().doRollover()
+        except OSError:
+            if self.stream is None:
+                try:
+                    self.stream = self._open()
+                except OSError:
+                    pass
+
+
 def log(message: str) -> None:
     sys.stdout.write(f"[{time.strftime('%H:%M:%S')}] {message}\n")
     sys.stdout.flush()
@@ -71,7 +91,7 @@ def setup_file_logging() -> None:
         logger = logging.getLogger("gretong.relay")
         logger.setLevel(logging.INFO)
         logger.propagate = False
-        handler = logging.handlers.RotatingFileHandler(
+        handler = _TolerantRotatingFileHandler(
             logs_dir() / "relay.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8"
         )
         handler.setFormatter(logging.Formatter("%(message)s"))
@@ -579,10 +599,12 @@ class RelayHandler(BaseHTTPRequestHandler):
         # before touching the local opencode CLI, so remote clients never get
         # the CLI's local agent/workspace behaviour unless the pool is down.
         tried_fallback = False
+        prefer_fallback_failed = False
         if prefer_fallback:
             tried_fallback = True
             if self._relay_fallback(None, payload, cfg, stream):
                 return
+            prefer_fallback_failed = True
         if not model_id:
             self._json(503, {
                 "error": {
@@ -600,7 +622,14 @@ class RelayHandler(BaseHTTPRequestHandler):
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
             return
         except IiiError as exc:
-            if not tried_fallback and self._relay_fallback(exc, payload, cfg, stream):
+            # In fallback-first mode the gateway is primary.  If its fallback
+            # failed transiently (e.g. a 429 from the Workers pool) and the
+            # direct lane could not serve either, give the gateway one more
+            # try before returning the aggregate III error.
+            if (
+                (not tried_fallback or prefer_fallback_failed)
+                and self._relay_fallback(exc, payload, cfg, stream)
+            ):
                 return
             self._complete_error(exc, model_id)
         except Exception as exc:  # pragma: no cover - defensive

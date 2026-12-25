@@ -2474,14 +2474,18 @@ class IiiEngine:
         if plan or not self._uses_direct(cfg) or not cfg.rotate_on_limit:
             return plan
         now = time.time()
-        candidates: list[tuple[int, str]] = []
+        candidates: list[tuple[int, float, str]] = []
         for proxy in effective_exits(cfg):
             if proxy is None or self._rotation_target(cfg, proxy) is None:
                 continue
-            cooling = self._cooldowns.get(_route_key(proxy), 0.0) > now
-            candidates.append((0 if cooling else 1, proxy))
-        candidates.sort(key=lambda item: item[0])
-        for _priority, proxy in candidates:
+            key = _route_key(proxy)
+            cooling = self._cooldowns.get(key, 0.0) > now
+            last_tried = self._route_rotated_at.get(key, 0.0)
+            # Cooling routes first, and among them the least recently tried
+            # slot, so one failing rotation does not starve the other slots.
+            candidates.append((0 if cooling else 1, last_tried, proxy))
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        for _priority, _last_tried, proxy in candidates:
             if await self._maybe_rotate(cfg, proxy):
                 return [proxy]
         return plan

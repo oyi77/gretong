@@ -1257,6 +1257,8 @@ class DirectProxyRotationTests(ReliabilityBase, unittest.IsolatedAsyncioTestCase
             "import os, sys\n"
             "with open(os.environ['FAKE_ROTATE_LOG'], 'a', encoding='utf-8') as fh:\n"
             "    fh.write(sys.argv[1] + '\\n')\n"
+            "if os.environ.get('FAKE_ROTATE_FAIL_PORT') == sys.argv[1]:\n"
+            "    sys.exit(1)\n"
             "sys.exit(int(os.environ.get('FAKE_ROTATE_EXIT', '0')))\n",
             encoding="utf-8",
         )
@@ -1264,6 +1266,7 @@ class DirectProxyRotationTests(ReliabilityBase, unittest.IsolatedAsyncioTestCase
         os.environ["FAKE_ROTATE_EXIT"] = str(code)
         self.addCleanup(os.environ.pop, "FAKE_ROTATE_LOG", None)
         self.addCleanup(os.environ.pop, "FAKE_ROTATE_EXIT", None)
+        self.addCleanup(os.environ.pop, "FAKE_ROTATE_FAIL_PORT", None)
         return script, log
 
     def _warp_conf(self, port: int, name: str = "proxy-1.conf", bind: str = "127.0.0.1") -> None:
@@ -1583,6 +1586,43 @@ class DirectProxyRotationTests(ReliabilityBase, unittest.IsolatedAsyncioTestCase
         self.assertEqual(engine.stats["attempts"], 4)
         self.assertNotIn(route, engine.cooldowns())
         self.assertIn("direct", engine.cooldowns())
+
+    async def test_all_cooling_failure_moves_to_next_warp_slot(self) -> None:
+        socks1 = self._socks()
+        socks2 = self._socks()
+        self._warp_conf(socks1.port, name="proxy-1.conf")
+        self._warp_conf(socks2.port, name="proxy-2.conf")
+        script, log = self._rotate_script(0)
+        os.environ["FAKE_ROTATE_FAIL_PORT"] = str(socks1.port)
+        cfg = IiiConfig(
+            enabled=True, transport="direct", exits=[], include_warp=True,
+            rotate_on_limit=True, rotate_script=str(script), rotate_min_interval_s=60.0,
+            rotate_max_per_request=2, timeout_s=10, persist_state=False,
+        )
+        engine = self._engine(cfg)
+        routes = [f"socks5://127.0.0.1:{socks1.port}", f"socks5://127.0.0.1:{socks2.port}"]
+        until = time.time() + 600.0
+        for key in ["direct", *routes]:
+            engine._cooldowns[key] = until
+            engine._cooldown_limit[key] = True
+        # First all-cooling request tries the first WARP slot, which fails; the
+        # global throttle prevents hammering the second slot in the same call.
+        self.assertEqual(await engine._plan_for_request(cfg), [])
+        self.assertEqual(log.read_text(encoding="utf-8").splitlines(), [str(socks1.port)])
+        self.assertEqual(engine.stats["rotation_failures"], 1)
+        self.assertEqual(engine.stats["rotations"], 0)
+        # After the throttle window, the next attempt skips the slot that just
+        # failed and rotates the other one.
+        engine._last_rotate_at -= 61.0
+        self.assertEqual(await engine._plan_for_request(cfg), [routes[1]])
+        self.assertEqual(
+            log.read_text(encoding="utf-8").splitlines(), [str(socks1.port), str(socks2.port)],
+        )
+        self.assertEqual(engine.stats["rotation_failures"], 1)
+        self.assertEqual(engine.stats["rotations"], 1)
+        self.assertNotIn(routes[1], engine._cooldowns)
+        self.assertIn(routes[0], engine._cooldowns)
+        self.assertIn("direct", engine._cooldowns)
 
     async def test_warp_rotate_script_only_targets_discovered_warp_slots(self) -> None:
         socks = self._socks()

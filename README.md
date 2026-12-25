@@ -259,8 +259,10 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
   to the remaining routes and the normal aggregate `429`.  Rotation is
   throttled globally and per route (`rotate_min_interval_s`, default 20 s) and
   capped per request (`rotate_max_per_request`, default 2).  When every route is
-  cooling, a new request first tries one rotation so a fresh WARP egress can
-  restore service.  `gretong iii set` accepts `include_warp`, `rotate_on_limit`,
+  cooling, a new request tries a rotation on the least recently tried WARP slot
+  first (the global throttle normally limits this to one attempt) so a fresh
+  egress can restore service, and a failing slot does not starve the others.
+  `gretong iii set` accepts `include_warp`, `rotate_on_limit`,
   `rotate_script`, `rotate_timeout_s`, `rotate_min_interval_s` and
   `rotate_max_per_request`; environment overrides are `III_INCLUDE_WARP`,
   `III_ROTATE_ON_LIMIT`, `III_ROTATE_SCRIPT`, `III_ROTATE_TIMEOUT`,

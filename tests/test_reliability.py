@@ -1474,6 +1474,98 @@ class DirectProxyRotationTests(ReliabilityBase, unittest.IsolatedAsyncioTestCase
         self.assertEqual(engine.stats["attempts"], 2)
         self.assertEqual(engine.stats["active"], 0)
 
+    def _moving_rotate_script(self, new_port: int) -> Path:
+        """Fake WARP script that rewrites proxy-1.conf to a new local port."""
+        import gretong.iii as iii_mod
+
+        script = self.home / "move-rotate.py"
+        script.write_text(
+            "import os, pathlib, sys\n"
+            "conf = pathlib.Path(os.environ['FAKE_ROTATE_CONF'])\n"
+            "text = conf.read_text(encoding='utf-8')\n"
+            "conf.write_text(text.replace(sys.argv[1], os.environ['FAKE_ROTATE_NEW_PORT']), encoding='utf-8')\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        os.environ["FAKE_ROTATE_CONF"] = str(self.home / "warp" / "proxy-1.conf")
+        os.environ["FAKE_ROTATE_NEW_PORT"] = str(new_port)
+        self.addCleanup(os.environ.pop, "FAKE_ROTATE_CONF", None)
+        self.addCleanup(os.environ.pop, "FAKE_ROTATE_NEW_PORT", None)
+        original = iii_mod._is_warp_rotate_script
+        iii_mod._is_warp_rotate_script = lambda _path: True  # type: ignore[assignment]
+        self.addCleanup(setattr, iii_mod, "_is_warp_rotate_script", original)
+        return script
+
+    async def test_rotation_follows_warp_slot_moved_to_new_port(self) -> None:
+        state = {"calls": 0}
+
+        def respond(handler: BaseHTTPRequestHandler, body: dict[str, Any], requests: list[Any]) -> None:
+            state["calls"] += 1
+            if state["calls"] == 1:
+                self._limit(handler)
+            else:
+                self._ok_chunk(handler, "MOVED OK")
+
+        base, requests = self._mock(respond)
+        old = self._socks()
+        new = self._socks()
+        self._warp_conf(old.port)
+        script = self._moving_rotate_script(new.port)
+        cfg = IiiConfig(
+            enabled=True, transport="direct", exits=[], include_warp=True,
+            rotate_on_limit=True, rotate_script=str(script), rotate_min_interval_s=0.0,
+            rotate_max_per_request=1, rotate_timeout_s=30.0, direct_first=False,
+            timeout_s=10, persist_state=False, models_url=base + "/v1/models",
+        )
+        old_route = f"socks5://127.0.0.1:{old.port}"
+        new_route = f"socks5://127.0.0.1:{new.port}"
+        engine = self._engine(cfg)
+        out = await engine.complete("@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "move"}]})
+        assert out.data is not None
+        self.assertEqual(out.data["choices"][0]["message"]["content"], "MOVED OK")
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(len(old.connects), 1)
+        self.assertGreaterEqual(len(new.connects), 1)
+        self.assertEqual(warp_exit_urls(), [new_route])
+        self.assertEqual(engine.stats["rotations"], 1)
+        self.assertEqual(engine.stats["rotation_failures"], 0)
+        self.assertEqual(engine.stats["attempts"], 2)
+        self.assertEqual(engine.stats["ok"], 1)
+        self.assertNotIn(old_route, engine.cooldowns())
+        self.assertNotIn(new_route, engine.cooldowns())
+
+    async def test_dead_warp_slot_rotates_on_connect_failure(self) -> None:
+        base, requests = self._mock(
+            lambda handler, body, reqs: self._ok_chunk(handler, "RECOVERED DEAD TUNNEL")
+        )
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        dead_port = probe.getsockname()[1]
+        probe.close()
+        live = self._socks()
+        self._warp_conf(dead_port)
+        script = self._moving_rotate_script(live.port)
+        cfg = IiiConfig(
+            enabled=True, transport="direct", exits=[], include_warp=True,
+            rotate_on_limit=True, rotate_script=str(script), rotate_min_interval_s=0.0,
+            rotate_max_per_request=1, rotate_timeout_s=30.0, direct_first=False,
+            timeout_s=10, persist_state=False, models_url=base + "/v1/models",
+        )
+        dead_route = f"socks5://127.0.0.1:{dead_port}"
+        engine = self._engine(cfg)
+        completion = await engine._complete_direct_json(
+            cfg, BIG, BIG, {"messages": [{"role": "user", "content": "dead tunnel"}]}, [dead_route],
+        )
+        assert completion.data is not None
+        self.assertEqual(completion.data["choices"][0]["message"]["content"], "RECOVERED DEAD TUNNEL")
+        self.assertEqual(len(requests), 1)
+        self.assertGreaterEqual(len(live.connects), 1)
+        self.assertEqual(engine.stats["rotations"], 1)
+        self.assertEqual(engine.stats["rotation_failures"], 0)
+        self.assertEqual(engine.stats["attempts"], 2)
+        self.assertEqual(engine.stats["ok"], 1)
+        self.assertNotIn(dead_route, engine.cooldowns())
+
     async def test_rotation_failure_keeps_cooldowns_and_reports_aggregate_429(self) -> None:
         base, requests = self._mock(lambda handler, body, reqs: self._limit(handler))
         socks = self._socks()

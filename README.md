@@ -245,23 +245,27 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
   `transport: "cli"` still excludes SOCKS/WARP exits because the legacy
   `opencode-cli.exe` lane rejects SOCKS (`UnsupportedProxyProtocol`) and needs
   HTTP proxies.
-* **WARP route rotation on 429.** On quota/limit failures for a rotatable
-  route, the `direct` transport runs the rotation script for that route's port
-  (`rotate_on_limit`, default on; `III_ROTATE_ON_LIMIT=0` disables).  The
-  script defaults to `warp/rotate.ps1` (also `$GRETONG_HOME/rotate.ps1`) or
-  `rotate_script` (`III_ROTATE_SCRIPT` / `GRETONG_ROTATE_SCRIPT`); PowerShell
-  scripts receive `-PortArg <port>`, `.py` scripts receive `<port>` as
-  `argv[1]`, other scripts receive `<port>` as `argv[1]`.  With the default
-  WARP script only ports present in `warp/*.conf` are rotated; a custom script
-  may rotate any configured proxy port.  A script exit code of `0` clears that
-  route's cooldown and retries it immediately in the same request; failures or
+* **WARP route rotation on 429.** On quota/limit failures or tunnel/connect
+  failures for a rotatable route, the `direct` transport runs the rotation
+  script for that route's port (`rotate_on_limit`, default on;
+  `III_ROTATE_ON_LIMIT=0` disables).  The script defaults to
+  `warp/rotate.ps1` (also `$GRETONG_HOME/rotate.ps1`) or `rotate_script`
+  (`III_ROTATE_SCRIPT` / `GRETONG_ROTATE_SCRIPT`); PowerShell scripts receive
+  `-PortArg <port>`, `.py` scripts receive `<port>` as `argv[1]`, other scripts
+  receive `<port>` as `argv[1]`.  With the default WARP script only ports
+  present in `warp/*.conf` are rotated; a custom script may rotate any
+  configured proxy port.  A script exit code of `0` clears that route's
+  cooldown and retries it immediately in the same request; failures or
   timeouts (`rotate_timeout_s`, default 90 s) keep the cooldown and fall through
-  to the remaining routes and the normal aggregate `429`.  Rotation is
-  throttled globally and per route (`rotate_min_interval_s`, default 20 s) and
-  capped per request (`rotate_max_per_request`, default 2).  When every route is
-  cooling, a new request tries a rotation on the least recently tried WARP slot
-  first (the global throttle normally limits this to one attempt) so a fresh
-  egress can restore service, and a failing slot does not starve the others.
+  to the remaining routes and the normal aggregate `429`.  The WARP script may
+  move a slot to a new local port (`warp/proxy-*.conf` is rewritten) when the
+  old listener cannot be stopped; the engine re-reads `warp/*.conf` after a
+  successful rotation and retries the new route.  Rotation is throttled
+  globally and per route (`rotate_min_interval_s`, default 20 s) and capped per
+  request (`rotate_max_per_request`, default 2).  When every route is cooling,
+  a new request tries a rotation on the least recently tried WARP slot first
+  (the global throttle normally limits this to one attempt) so a fresh egress
+  can restore service, and a failing slot does not starve the others.
   `gretong iii set` accepts `include_warp`, `rotate_on_limit`,
   `rotate_script`, `rotate_timeout_s`, `rotate_min_interval_s` and
   `rotate_max_per_request`; environment overrides are `III_INCLUDE_WARP`,

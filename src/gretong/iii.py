@@ -1898,6 +1898,21 @@ def _is_client_error_text(text: str) -> bool:
     return status in ("400", "404", "413", "422")
 
 
+_ROTATE_TRANSPORT_ERRORS = (
+    "socks5 connect failed", "socks4 connect failed",
+    "connection refused", "connection reset", "connection aborted",
+    "host unreachable", "network unreachable", "network is unreachable",
+    "no connection could be made", "connected party did not properly respond",
+    "remote end closed connection", "proxy closed the connection",
+)
+
+
+def _is_rotation_transport_error(error: str) -> bool:
+    """True when the error means the local exit route itself is unusable."""
+    low = str(error or "").lower()
+    return any(token in low for token in _ROTATE_TRANSPORT_ERRORS)
+
+
 # ------------------------------------------------------ WARP route rotation
 def direct_rotate_script(cfg: IiiConfig) -> Path | None:
     """Resolve the route rotation script for the direct transport."""
@@ -2417,11 +2432,16 @@ class IiiEngine:
                 return None
         return script, port
 
-    async def _maybe_rotate(self, cfg: IiiConfig, proxy: str | None) -> bool:
-        """Run the rotation script once for a rate-limited route."""
+    async def _maybe_rotate(self, cfg: IiiConfig, proxy: str | None) -> str | None:
+        """Run the rotation script once for a rate-limited or dead route.
+
+        Returns the route to retry: normally ``proxy`` itself, or the new local
+        SOCKS5 route when a WARP slot had to move to another port because its
+        old listener could not be stopped.  ``None`` means rotation failed.
+        """
         target = self._rotation_target(cfg, proxy)
-        if target is None:
-            return False
+        if target is None or proxy is None:
+            return None
         script, port = target
         if self._rotate_lock is None:
             self._rotate_lock = asyncio.Lock()
@@ -2430,12 +2450,14 @@ class IiiEngine:
             min_interval = max(0.0, float(cfg.rotate_min_interval_s if cfg.rotate_min_interval_s is not None else 20.0))
             key = _route_key(proxy)
             if min_interval > 0 and now - self._last_rotate_at < min_interval:
-                return False
+                return None
             if min_interval > 0 and now - self._route_rotated_at.get(key, 0.0) < min_interval:
-                return False
+                return None
             self._last_rotate_at = now
             self._route_rotated_at[key] = now
             timeout = max(5.0, float(cfg.rotate_timeout_s or 90.0))
+            warp_script = _is_warp_rotate_script(script)
+            warp_before = set(warp_exit_urls()) if warp_script else set()
             proc: asyncio.subprocess.Process | None = None
             ok = False
             try:
@@ -2460,13 +2482,24 @@ class IiiEngine:
                 if isinstance(exc, asyncio.CancelledError):
                     raise
                 ok = False
-            if ok:
-                self.stats["rotations"] += 1
-                self._mark_success(proxy, cfg)
-                self._probe_cache[key] = (time.time() + 10.0, True)
-            else:
+            if not ok:
                 self.stats["rotation_failures"] += 1
-            return ok
+                return None
+            route = proxy
+            if warp_script:
+                # A WARP script may have moved the slot to a new local port
+                # (e.g. the old wireproxy could not be stopped): follow it.
+                warp_after = set(warp_exit_urls())
+                if proxy not in warp_after:
+                    added = sorted(warp_after - warp_before)
+                    if added:
+                        route = added[0]
+            self.stats["rotations"] += 1
+            self._mark_success(proxy, cfg)
+            if route != proxy:
+                self._mark_success(route, cfg)
+            self._probe_cache[_route_key(route)] = (time.time() + 10.0, True)
+            return route
 
     async def _plan_for_request(self, cfg: IiiConfig) -> list[str | None]:
         """Usable route plan; rotate one cooling route if everything is parked."""
@@ -2486,8 +2519,9 @@ class IiiEngine:
             candidates.append((0 if cooling else 1, last_tried, proxy))
         candidates.sort(key=lambda item: (item[0], item[1]))
         for _priority, _last_tried, proxy in candidates:
-            if await self._maybe_rotate(cfg, proxy):
-                return [proxy]
+            rotated = await self._maybe_rotate(cfg, proxy)
+            if rotated:
+                return [rotated]
         return plan
 
     def _cooling_error(self, cfg: IiiConfig) -> IiiError:
@@ -2652,13 +2686,15 @@ class IiiEngine:
                 self._mark_failure(cfg, proxy, error, retry_after=retry_after)
                 errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error)}")
                 if (
-                    retry_after is not None and proxy is not None and rotations_left > 0
+                    proxy is not None and rotations_left > 0
+                    and (retry_after is not None or _is_rotation_transport_error(error))
                     and self._rotation_target(cfg, proxy) is not None
                 ):
                     rotations_left -= 1
-                    if await self._maybe_rotate(cfg, proxy):
-                        # Fresh WARP/proxy egress: retry the same route immediately.
-                        queue.insert(index, proxy)
+                    rotated = await self._maybe_rotate(cfg, proxy)
+                    if rotated:
+                        # Fresh egress or a new local WARP port: retry now.
+                        queue.insert(index, rotated)
         finally:
             self.stats["active"] -= 1
             sem.release()
@@ -2789,12 +2825,14 @@ class IiiEngine:
                     )
                     errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error or 'empty answer')}")
                     if (
-                        retry_after is not None and proxy is not None and rotations_left > 0
+                        proxy is not None and rotations_left > 0
+                        and (retry_after is not None or _is_rotation_transport_error(error))
                         and self._rotation_target(cfg, proxy) is not None
                     ):
                         rotations_left -= 1
-                        if await self._maybe_rotate(cfg, proxy):
-                            queue.insert(index, proxy)
+                        rotated = await self._maybe_rotate(cfg, proxy)
+                        if rotated:
+                            queue.insert(index, rotated)
                     continue
                 # First upstream chunk arrived: commit to this route and stream.
                 self._mark_success(proxy, cfg)

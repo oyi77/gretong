@@ -49,6 +49,7 @@ _ENV_KEYS = (
     "III_MAX_QUEUE", "III_QUEUE_TIMEOUT", "III_LIMIT_COOLDOWN", "III_PERSIST_STATE",
     "III_DIRECT_FIRST", "III_STRICT_MODELS", "III_VERIFY_CLI_MODELS",
     "III_FALLBACK_URL", "III_FALLBACK_MODEL", "III_FALLBACK_TOKEN", "III_FALLBACK_FIRST",
+    "III_TRANSPORT", "III_DIRECT_USER_AGENT",
 )
 
 
@@ -564,10 +565,344 @@ class GatewayFallbackTests(ReliabilityBase, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(80.0 <= float(ctx.exception.failure.park_seconds or 0) <= 91.0)
 
 
+def _send_json(handler: BaseHTTPRequestHandler, status: int, obj: Any, headers: dict[str, str] | None = None) -> None:
+    data = json.dumps(obj).encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(data)))
+    for key, value in (headers or {}).items():
+        handler.send_header(key, value)
+    handler.end_headers()
+    handler.wfile.write(data)
+
+
+def _send_sse(handler: BaseHTTPRequestHandler, events: list[Any]) -> None:
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream")
+    handler.end_headers()
+    for event in events:
+        chunk = event if isinstance(event, bytes) else (
+            "data: " + json.dumps(event, separators=(",", ":")) + "\n\n"
+        ).encode("utf-8")
+        handler.wfile.write(chunk)
+        handler.wfile.flush()
+
+
+def _start_mock(respond):  # noqa: ANN001, ANN202
+    requests: list[dict[str, Any]] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:  # noqa: ANN401
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            _send_json(self, 200, {"object": "list", "data": [{"id": BIG, "object": "model"}]})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            try:
+                body = json.loads(raw or b"{}")
+            except Exception:
+                body = {}
+            requests.append({
+                "path": self.path,
+                "headers": {k.lower(): v for k, v in self.headers.items()},
+                "body": body,
+            })
+            respond(self, body, requests)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    return server, thread, base, requests
+
+
+class DirectTransportTests(ReliabilityBase, unittest.IsolatedAsyncioTestCase):
+    """Stateless direct HTTP bridge: remote payload in, upstream payload out."""
+
+    async def asyncSetUp(self) -> None:
+        ReliabilityBase.setUp(self)
+
+    async def asyncTearDown(self) -> None:
+        ReliabilityBase.tearDown(self)
+
+    def _mock(self, respond):  # noqa: ANN001, ANN202
+        server, thread, base, requests = _start_mock(respond)
+        self.addCleanup(self._stop, server, thread)
+        return base, requests
+
+    @staticmethod
+    def _stop(server: ThreadingHTTPServer, thread: threading.Thread) -> None:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
+
+    def _engine(self, base: str):
+        cfg = IiiConfig(
+            enabled=True, transport="direct", exits=[], timeout_s=10,
+            persist_state=False, models_url=base + "/v1/models",
+        )
+        return cfg, IiiEngine(self._catalog(cfg), config_loader=lambda: cfg)
+
+    async def test_direct_json_forwards_caller_payload_without_local_context(self) -> None:
+        def respond(handler: BaseHTTPRequestHandler, body: dict[str, Any], requests: list[Any]) -> None:
+            _send_json(handler, 200, {
+                "id": "up-1", "object": "chat.completion", "model": body.get("model"),
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "DIRECT OK"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+            })
+
+        base, requests = self._mock(respond)
+        cfg, engine = self._engine(base)
+        messages = [
+            {"role": "system", "content": "You are terse."},
+            {"role": "user", "content": [{"type": "text", "text": "remote context only"}]},
+            {"role": "assistant", "content": "prior answer"},
+            {"role": "user", "content": "repeat"},
+        ]
+        tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+        out = await engine.complete("@grt/iii/" + BIG, {
+            "messages": messages, "temperature": 0.2, "max_tokens": 64,
+            "tools": tools, "tool_choice": "auto", "stream_options": {"include_usage": True},
+        })
+        assert out.data is not None
+        self.assertEqual(out.data["model"], "@grt/iii/" + BIG)
+        self.assertEqual(out.data["choices"][0]["message"]["content"], "DIRECT OK")
+        self.assertEqual(len(requests), 1)
+        sent = requests[0]
+        self.assertEqual(sent["path"], "/v1/chat/completions")
+        self.assertEqual(sent["body"]["model"], BIG)
+        self.assertEqual(sent["body"]["messages"], messages)
+        self.assertEqual(sent["body"]["tools"], tools)
+        self.assertEqual(sent["body"]["tool_choice"], "auto")
+        self.assertEqual(sent["body"]["temperature"], 0.2)
+        self.assertEqual(sent["body"]["max_tokens"], 64)
+        self.assertFalse(sent["body"]["stream"])
+        self.assertNotIn("stream_options", sent["body"])
+        blob = json.dumps(sent["body"])
+        for local_marker in ("Code Mode", "Working directory", "opencode-cli", ":\\opencode", "/opencode"):
+            self.assertNotIn(local_marker, blob)
+        self.assertEqual(sent["headers"].get("authorization"), "Bearer public")
+        self.assertIn("opencode/", sent["headers"].get("user-agent", ""))
+        self.assertEqual(sent["headers"].get("x-opencode-client"), "cli")
+        self.assertEqual(engine.stats["ok"], 1)
+        health = await engine.health()
+        self.assertEqual(health["transport"], "direct")
+        self.assertTrue(health["enabled"])
+
+        # Gateway lane forwards the same stateless payload shape.
+        cfg_gw = Config(farming_enabled=False)
+        gw = Gateway(cfg_gw, IiiRuntime(catalog=engine.catalog, engine=engine))
+        result = await gw.execute(
+            "@grt/iii/" + BIG,
+            {"messages": [{"role": "user", "content": "gateway"}], "temperature": 0.3},
+            stream=False,
+        )
+        self.assertEqual(result.data["choices"][0]["message"]["content"], "DIRECT OK")
+        self.assertEqual(requests[-1]["body"]["messages"], [{"role": "user", "content": "gateway"}])
+        self.assertEqual(requests[-1]["body"]["temperature"], 0.3)
+
+    async def test_direct_stream_passthrough_and_model_rewrite(self) -> None:
+        def respond(handler: BaseHTTPRequestHandler, body: dict[str, Any], requests: list[Any]) -> None:
+            model = body.get("model") or BIG
+            base_chunk = {"id": "cmpl-up", "object": "chat.completion.chunk", "created": 1, "model": model}
+            _send_sse(handler, [
+                {**base_chunk, "choices": [{"index": 0, "delta": {"role": "assistant", "content": "Hello"}, "finish_reason": None}]},
+                {**base_chunk, "choices": [{"index": 0, "delta": {"content": " world"}, "finish_reason": None}]},
+                {**base_chunk, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                {**base_chunk, "choices": [], "usage": {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}},
+                b"data: [DONE]\n\n",
+            ])
+
+        base, requests = self._mock(respond)
+        cfg, engine = self._engine(base)
+        completion = await engine.complete(
+            "@grt/iii/" + BIG,
+            {"messages": [{"role": "user", "content": "say hello"}], "temperature": 0.1},
+            stream=True,
+        )
+        self.assertTrue(completion.stream)
+        chunks = [chunk async for chunk in completion.chunks]  # type: ignore[union-attr]
+        text = b"".join(chunks).decode("utf-8")
+        self.assertIn('"content":"Hello"', text)
+        self.assertIn('"content":" world"', text)
+        self.assertIn('"model":"@grt/iii/' + BIG + '"', text)
+        self.assertNotIn('"model":"' + BIG + '"', text)
+        self.assertIn('"prompt_tokens":4', text)
+        self.assertTrue(text.rstrip().endswith("data: [DONE]"))
+        sent = requests[0]
+        self.assertTrue(sent["body"]["stream"])
+        self.assertEqual(sent["body"]["stream_options"], {"include_usage": True})
+        self.assertEqual(sent["body"]["messages"], [{"role": "user", "content": "say hello"}])
+        self.assertEqual(engine.stats["ok"], 1)
+        self.assertEqual(engine.stats["active"], 0)
+
+    async def test_direct_429_uses_retry_after_header_and_cools_route(self) -> None:
+        def respond(handler: BaseHTTPRequestHandler, body: dict[str, Any], requests: list[Any]) -> None:
+            _send_json(
+                handler, 429,
+                {"type": "error", "error": {"type": "FreeUsageLimitError", "message": "Free usage limit reached."}},
+                {"Retry-After": "90"},
+            )
+
+        base, requests = self._mock(respond)
+        cfg, engine = self._engine(base)
+        with self.assertRaises(IiiError) as first:
+            await engine.complete("@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "hi"}]})
+        self.assertTrue(first.exception.limit)
+        self.assertGreaterEqual(float(first.exception.retry_after_s or 0), 88.0)
+        self.assertLessEqual(float(first.exception.retry_after_s or 0), 91.0)
+        status, code, _kind, _message, ra = classify_iii_error(first.exception)
+        self.assertEqual((status, code), (429, "rate_limit_exceeded"))
+        self.assertGreaterEqual(float(ra or 0), 88.0)
+        self.assertEqual(len(requests), 1)
+
+        # The route is cooling down: the next call fails fast without hitting upstream.
+        with self.assertRaises(IiiError) as second:
+            await engine.complete("@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(len(requests), 1)
+        self.assertTrue(second.exception.limit)
+        self.assertGreaterEqual(float(second.exception.retry_after_s or 0), 80.0)
+        self.assertLessEqual(float(second.exception.retry_after_s or 0), 91.0)
+
+        # A streaming request on a fresh engine also reports the limit before any chunk.
+        base2, _requests2 = self._mock(lambda h, b, r: _send_json(
+            h, 429,
+            {"type": "error", "error": {"type": "FreeUsageLimitError", "message": "Free usage limit reached."}},
+            {"Retry-After": "60"},
+        ))
+        _cfg2, engine2 = self._engine(base2)
+        with self.assertRaises(IiiError) as streaming:
+            await engine2.complete(
+                "@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "hi"}]}, stream=True,
+            )
+        self.assertTrue(streaming.exception.limit)
+        self.assertGreaterEqual(float(streaming.exception.retry_after_s or 0), 58.0)
+
+    async def test_direct_429_body_retry_after_ms_without_header(self) -> None:
+        def respond(handler: BaseHTTPRequestHandler, body: dict[str, Any], requests: list[Any]) -> None:
+            _send_json(handler, 429, {
+                "type": "error",
+                "error": {"type": "FreeUsageLimitError", "message": "Free usage limit reached.", "retryAfterMs": 45000},
+            })
+
+        base, _requests = self._mock(respond)
+        _cfg, engine = self._engine(base)
+        with self.assertRaises(IiiError) as ctx:
+            await engine.complete("@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "hi"}]})
+        self.assertTrue(ctx.exception.limit)
+        self.assertGreaterEqual(float(ctx.exception.retry_after_s or 0), 43.0)
+        self.assertLessEqual(float(ctx.exception.retry_after_s or 0), 46.0)
+
+    async def test_direct_client_error_is_not_cooled_down(self) -> None:
+        def respond(handler: BaseHTTPRequestHandler, body: dict[str, Any], requests: list[Any]) -> None:
+            _send_json(handler, 400, {"error": {"message": "messages: invalid schema", "type": "invalid_request_error"}})
+
+        base, requests = self._mock(respond)
+        _cfg, engine = self._engine(base)
+        with self.assertRaises(IiiError) as first:
+            await engine.complete("@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "hi"}]})
+        status, code, kind, _message, _ra = classify_iii_error(first.exception)
+        self.assertEqual((status, code, kind), (400, "invalid_request", "invalid_request_error"))
+        self.assertEqual(engine.cooldowns(), {})
+        with self.assertRaises(IiiError):
+            await engine.complete("@grt/iii/" + BIG, {"messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(engine.cooldowns(), {})
+
+    async def test_direct_transport_enabled_without_cli_and_env_override(self) -> None:
+        self.assertTrue(IiiConfig(transport="direct").effective_enabled)
+        self.assertFalse(IiiConfig(transport="cli", cli=str(self.home / "missing.exe")).effective_enabled)
+        self.assertEqual(IiiConfig().transport, "direct")
+        self.assertEqual(IiiConfig().to_dict()["transport"], "direct")
+        os.environ["III_TRANSPORT"] = "cli"
+        self.assertEqual(IiiConfig.load().transport, "cli")
+        os.environ["III_TRANSPORT"] = "direct"
+        self.assertEqual(IiiConfig.load().transport, "direct")
+
+    async def test_direct_relay_forwards_remote_payload_and_streams(self) -> None:
+        def respond(handler: BaseHTTPRequestHandler, body: dict[str, Any], requests: list[Any]) -> None:
+            if body.get("stream"):
+                chunk = {
+                    "id": "up-s", "object": "chat.completion.chunk", "created": 1,
+                    "model": body.get("model"),
+                    "choices": [{"index": 0, "delta": {"content": "relay-direct"}, "finish_reason": None}],
+                }
+                _send_sse(handler, [chunk, b"data: [DONE]\n\n"])
+                return
+            _send_json(handler, 200, {
+                "id": "up-j", "object": "chat.completion", "model": body.get("model"),
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "relay-json"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            })
+
+        base, requests = self._mock(respond)
+        cfg = IiiConfig(
+            enabled=True, transport="direct", exits=[], timeout_s=10,
+            persist_state=False, models_url=base + "/v1/models",
+        )
+        cfg.save()
+        catalog = self._catalog(cfg)
+        engine = IiiEngine(catalog, config_loader=lambda: cfg)
+        relay = RelayServer(("127.0.0.1", 0), IiiRuntime(catalog=catalog, engine=engine))
+        relay.start_loop()
+        thread = threading.Thread(target=relay.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        relay_base = f"http://127.0.0.1:{relay.server_address[1]}"
+        try:
+            import urllib.request
+
+            def call(payload: dict[str, Any]) -> tuple[int, bytes]:
+                req = urllib.request.Request(
+                    relay_base + "/v1/chat/completions",
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    return resp.status, resp.read()
+
+            status, body = await asyncio.to_thread(call, {
+                "model": BIG, "messages": [{"role": "user", "content": "from remote box"}],
+                "temperature": 0.4, "seed": 7, "response_format": {"type": "json_object"},
+            })
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["choices"][0]["message"]["content"], "relay-json")
+            sent = requests[-1]["body"]
+            self.assertEqual(sent["messages"], [{"role": "user", "content": "from remote box"}])
+            self.assertEqual(sent["temperature"], 0.4)
+            self.assertEqual(sent["seed"], 7)
+            self.assertEqual(sent["response_format"], {"type": "json_object"})
+            self.assertFalse(sent["stream"])
+
+            status, body = await asyncio.to_thread(call, {
+                "model": BIG, "messages": [{"role": "user", "content": "stream it"}], "stream": True,
+            })
+            self.assertEqual(status, 200)
+            text = body.decode("utf-8")
+            self.assertIn("relay-direct", text)
+            self.assertIn("[DONE]", text)
+            self.assertTrue(requests[-1]["body"]["stream"])
+            self.assertEqual(requests[-1]["body"]["stream_options"], {"include_usage": True})
+
+            health_req = urllib.request.Request(relay_base + "/health")
+            with urllib.request.urlopen(health_req, timeout=10) as resp:
+                health = json.loads(resp.read())
+            self.assertEqual(health["transport"], "direct")
+            self.assertTrue(health["ok"])
+        finally:
+            relay.shutdown()
+            relay.server_close()
+            thread.join(timeout=5)
+            relay.stop_loop()
+
+
 def load_tests(loader, tests, pattern):  # noqa: ANN001
     suite = unittest.TestSuite()
     for case in (
-        RetryAfterParsingTests, EngineReliabilityTests, RelayFallbackTests, GatewayFallbackTests,
+        RetryAfterParsingTests, EngineReliabilityTests, DirectTransportTests,
+        RelayFallbackTests, GatewayFallbackTests,
     ):
         suite.addTests(loader.loadTestsFromTestCase(case))
     return suite

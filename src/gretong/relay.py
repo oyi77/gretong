@@ -101,10 +101,13 @@ def prepare_payload(body: dict[str, Any]) -> dict[str, Any]:
     if not messages:
         messages = [{"role": "user", "content": ""}]
     out: dict[str, Any] = {"messages": messages}
-    # Forward function-calling and soft generation options to the engine.
+    # Forward function-calling and generation options to the engine (the
+    # direct HTTP transport passes them to upstream natively).
     for key in (
         "tools", "tool_choice", "max_tokens", "max_completion_tokens",
-        "temperature", "top_p", "stop",
+        "temperature", "top_p", "stop", "presence_penalty", "frequency_penalty",
+        "seed", "response_format", "parallel_tool_calls", "reasoning_effort",
+        "stream_options", "n", "logit_bias", "user",
     ):
         if key in body and body[key] is not None:
             out[key] = body[key]
@@ -443,7 +446,10 @@ class RelayHandler(BaseHTTPRequestHandler):
                 "ok": True,
                 "service": "gretong-iii-relay",
                 "version": __version__,
+                "transport": health.get("transport"),
+                "chat_url": health.get("chat_url"),
                 "cli": bool(health.get("cli_exists")),
+                "cli_exists": bool(health.get("cli_exists")),
                 "exits": exits,
                 "models": int(health.get("models", {}).get("count") or 0),
                 "catalog": health.get("models", {}),

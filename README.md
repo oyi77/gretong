@@ -1,8 +1,9 @@
 # gretong
 
 Local OpenAI- and Anthropic-compatible gateway for free-tier Workers AI models
-and free opencode.ai models driven through the III CLI, with a dynamic model
-catalog, an encrypted account pool and an automated account farmer.
+and free opencode.ai models (served through a stateless HTTP inference bridge
+by default, with the legacy III CLI as an opt-in transport), with a dynamic
+model catalog, an encrypted account pool and an automated account farmer.
 
 This repository is a **clean-room Python reimplementation** of the
 closed-source `gretong` v1.0.3 binary originally published at
@@ -40,19 +41,32 @@ available or used.
        {base}/accounts/{account_id}/ai/v1/chat/completions
 ```
 
-The gateway also exposes the **III engine** (`src/gretong/iii.py`), which drives
-the bundled `opencode-cli.exe` for free opencode.ai models as
-`@grt/iii/<id>` — right next to Workers AI models and inside the same combos:
+The gateway also exposes the **III engine** (`src/gretong/iii.py`) for free
+opencode.ai models as `@grt/iii/<id>` — right next to Workers AI models and
+inside the same combos.  By default it is a **stateless HTTP inference bridge**:
+the caller's OpenAI payload (messages, tools, sampling options, stream) is
+forwarded verbatim to the upstream chat-completions endpoint, with no local
+workspace, agent prompt, session or CLI involved:
 
 ```
   @grt/iii/<id> ──▶ III engine (async)
                       │  dynamic catalog (store/iii-models.json)
-                      │  direct first, then Psiphon exits round-robin
+                      │  direct first, then HTTP exits round-robin
                       │  per-route cooldowns + TCP liveness probes
                       ▼
-                opencode-cli.exe run --standalone --format json
-                  --model opencode/<id> --auto     (per request)
+                POST https://opencode.ai/inference/openai/v1/chat/completions
+                  Authorization: Bearer public
+                  User-Agent: opencode/latest/2.2.7/cli   (plain header)
 ```
+
+`opencode-cli.exe` is **not** a pure inference client: it is an agentic
+workspace runner (`opencode-cli.exe run --standalone ... --auto`) that injects
+its local agent prompt, environment block, working directory and tool catalog
+into every request, and can call local tools.  That is why the old CLI lane
+could answer remote prompts with context from this machine.  The legacy lane
+is still available with `transport: "cli"` (`III_TRANSPORT=cli`), but it is
+opt-in; the default `transport: "direct"` needs no CLI binary, profile or
+work directory at all.
 
 The same engine powers a standalone OpenAI-compatible relay
 (`gretong relay --port 30200`), a drop-in replacement for the old static
@@ -158,6 +172,22 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
 
 ### III free-model engine
 
+* **Transports.** `transport: "direct"` (default; `III_TRANSPORT=direct`) is a
+  stateless OpenAI-compatible HTTP bridge.  `messages` (including image parts
+  and `tool` / `assistant.tool_calls` history), `tools`, `tool_choice`,
+  `temperature`, `top_p`, `max_tokens`, `max_completion_tokens`, `stop`,
+  `presence_penalty`, `frequency_penalty`, `seed`, `response_format`,
+  `parallel_tool_calls`, `reasoning_effort`, `stream` and `stream_options` are
+  sent to upstream unchanged; the response (JSON or SSE) is passed back with
+  the public `@grt/iii/<id>` model name.  The upstream endpoint is derived from
+  `III_MODELS_URL` (`.../models` -> `.../chat/completions`).  Requests carry
+  `Authorization: Bearer public` and the official CLI's `User-Agent` header
+  (`III_DIRECT_USER_AGENT` overrides it); no account, token, workspace or CLI
+  is required.  `transport: "cli"` keeps the legacy
+  `opencode-cli.exe run --standalone --format json --model opencode/<id> --auto`
+  lane (agentic, rooted at `work`, soft-hint parameters and prompt-based tool
+  shims) for users who explicitly want it.  The `direct` default is also what
+  keeps prompts from other machines free of this machine's local context.
 * **Dynamic catalog.** `store/iii-models.json` is fetched from
   `https://opencode.ai/inference/openai/v1/models` (chat models with zero text
   price exposing `chat-completions` or `responses`).  That feed is authoritative:
@@ -183,14 +213,16 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
   fails over to the next route.  Quota/limit failures (`429`,
   `retryAfterMs`, `Retry-After`) cool the route down for the upstream
   `retryAfterMs` (falling back to `limit_cooldown_s`, default 300 s); other
-  failures use `direct_cooldown_s` / `exit_cooldown_s`.  When every route is
-  cooling, requests fail fast with `429` + `Retry-After` (or the remaining
-  shortest cooldown) instead of spawning CLI processes.  Cooldowns are
-  persisted to `store/iii-cooldowns.json` (disable with
+  failures use `direct_cooldown_s` / `exit_cooldown_s`.  Upstream `Retry-After`
+  headers and body `retryAfterMs` values are both honoured.  When every route
+  is cooling, requests fail fast with `429` + `Retry-After` (or the remaining
+  shortest cooldown) without attempting any route.  Cooldowns are persisted to
+  `store/iii-cooldowns.json` (disable with
   `persist_state=false` / `III_PERSIST_STATE=0`) so a gateway or relay
   restart does not immediately retry an exhausted route.
-* **Bounded queue.** `max_parallel` (`III_MAX_PARALLEL`) bounds concurrent CLI
-  runs; `max_queue` (`III_MAX_QUEUE`, default 64) bounds waiters and
+* **Bounded queue.** `max_parallel` (`III_MAX_PARALLEL`) bounds concurrent
+  upstream attempts (HTTP requests or CLI runs); `max_queue` (`III_MAX_QUEUE`,
+  default 64) bounds waiters and
   `queue_timeout_s` (`III_QUEUE_TIMEOUT`, default 20 s) bounds how long a
   request may wait for a slot.  Overflow or timeout answers `429` with
   `Retry-After` instead of growing memory unboundedly.
@@ -198,9 +230,9 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
   `host:port` defaults to `http://`).  `exit_file` (`III_EXITS_FILE`) adds one
   or more HTTP proxy URLs per line (`#` comments allowed) and is re-read on
   every route plan, so proxies can be rotated or appended without restarting.
-  The opencode CLI does not support SOCKS proxies
-  (`UnsupportedProxyProtocol`), so exits must be HTTP proxies (for example
-  Psiphon HTTP endpoints or a local SOCKS→HTTP bridge).
+  Exits must be HTTP proxies (for example Psiphon HTTP endpoints or a local
+  SOCKS→HTTP bridge): the direct transport uses `urllib`'s HTTP proxy/CONNECT
+  support, and the legacy CLI rejects SOCKS (`UnsupportedProxyProtocol`).
 * **Gateway fallback.** `iii_fallback_models` in `store/config.json`
   (`GRETONG_III_FALLBACK`, comma-separated) lists Workers AI `@grt/...` models
   that `Gateway.execute` tries automatically when every III attempt fails
@@ -224,36 +256,35 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
   `POST /v1/messages` work, combos can mix Workers AI and III members, and
   `GET /health` includes an `iii` section (CLI, model count, exits, stats,
   cooldowns).  Unknown `@grt/iii/...` names answer `404 GRT_MODEL_GONE`.
-* **Multimodal attachments.** OpenAI-style `image_url` parts (base64 `data:`
-  URLs or `http(s)` URLs, up to 8 images, 20 MB each) are materialised as
-  temporary files and attached with `--file`.  The CLI ignores `--file` when
-  the prompt arrives on stdin, so attachment requests pass the folded prompt as
-  a positional argument (and require it to fit in 24,000 characters; a longer
-  prompt fails clearly instead of dropping the image).  Temporary files are
-  always cleaned up afterwards.  The selected model must accept image input
-  (for example `mimo-v2.6-flash-free` or `deepseek-v4.1-flash-free`).
-* **Tool calling (OpenAI and Anthropic).** `tools` and `tool_choice` (`auto`,
-  `none`, `required`/`any`, or a specific function/tool) are translated through
-  a strict prompt-based JSON protocol; the CLI's built-in tools are explicitly
-  disabled for those requests.  Replies become OpenAI `tool_calls`
-  (`finish_reason: "tool_calls"`) or Anthropic `tool_use` blocks
-  (`stop_reason: "tool_use"`), and history with `assistant.tool_calls` plus
-  `tool` / `tool_result` messages is serialised back into the prompt.  Streaming
-  requests that use tools are buffered and converted to SSE, including
-  tool-call deltas and Anthropic `input_json_delta` events.
+* **Multimodal attachments.** In `direct` mode, OpenAI-style `image_url` parts
+  (base64 `data:` URLs or `http(s)` URLs) are forwarded untouched to the
+  upstream model — nothing is downloaded or written to this machine's disk.
+  In legacy `cli` mode they are materialised as temporary files and attached
+  with `--file`; the CLI ignores `--file` when the prompt arrives on stdin, so
+  attachment requests pass the folded prompt as a positional argument (and
+  require it to fit in 24,000 characters).  Temporary files are always cleaned
+  up afterwards.  The selected model must accept image input.
+* **Tool calling (OpenAI and Anthropic).** In `direct` mode, `tools`,
+  `tool_choice`, `assistant.tool_calls` and `tool` messages are sent natively
+  and upstream `tool_calls` (JSON or streamed deltas) are passed back for the
+  caller to execute; the gateway/relay never runs local tools.  In legacy
+  `cli` mode, tools are translated through a strict prompt-based JSON protocol
+  with the CLI's built-in tools disabled, replies are converted to OpenAI
+  `tool_calls` (`finish_reason: "tool_calls"`) or Anthropic `tool_use` blocks
+  (`stop_reason: "tool_use"`), and tool-using streams are buffered and
+  converted to SSE (including Anthropic `input_json_delta` events).
 
 #### III parameter support
 
-The III CLI's `run` command has no sampling flags, so parameters are **not**
-silently claimed to be forwarded:
+In `direct` mode every standard OpenAI chat-completions field is forwarded
+natively.  The legacy `cli` mode's `run` command has no sampling flags, so
+there parameters are **not** silently claimed to be forwarded:
 
-| Request field | III engine handling |
-| --- | --- |
-| `messages`, `stream`, `tools`, `tool_choice`, `image_url` | Real translation (see above) |
-| `max_tokens`, `max_completion_tokens` | Soft prompt hint ("keep under roughly N tokens") |
-| `temperature` | Soft prompt hint (≤ 0.3 deterministic, ≥ 1.2 creative) |
-| `stop` | Soft prompt hint asking the model to avoid the sequences |
-| `top_p`, `presence_penalty`, `frequency_penalty`, `seed`, `response_format`, `parallel_tool_calls`, `reasoning_effort` | Ignored by the III engine (no CLI flag) |
+| Request field | `direct` (default) | `cli` (legacy, opt-in) |
+| --- | --- | --- |
+| `messages`, `stream`, `tools`, `tool_choice`, `image_url` | Forwarded natively | Prompt translation / temp `--file` attachments |
+| `max_tokens`, `max_completion_tokens` | Forwarded natively | Soft prompt hint ("keep under roughly N tokens") |
+| `temperature`, `top_p`, `stop`, `presence_penalty`, `frequency_penalty`, `seed`, `response_format`, `parallel_tool_calls`, `reasoning_effort` | Forwarded natively | `temperature`/`stop` soft hints; `top_p`, penalties, `seed`, `response_format`, `parallel_tool_calls`, `reasoning_effort` ignored (no CLI flag) |
 
 Workers AI upstream models keep using the gateway's own parameter forwarding;
 the table describes III models and the standalone relay.
@@ -292,9 +323,10 @@ that clamp or set another cap in seconds.  Existing service environments still
 require a service restart to pick up launcher changes.
 
 **Reliability and automatic fallback.** The relay shares `store/iii.json` and
-the persisted cooldown state with the gateway.  Quota errors preserve the CLI's
-structured `status`, `retryAfterMs` and error `kind`; routes cool down for the
-upstream retry window and responses carry `Retry-After` (seconds) on `429`.
+the persisted cooldown state with the gateway.  Quota errors preserve the
+upstream `status`, `Retry-After`/`retryAfterMs` and error `kind`; routes cool
+down for the upstream retry window and responses carry `Retry-After` (seconds)
+on `429`.
 When every III route is cooling or the queue is saturated, the relay can
 forward the request to a sibling gateway instead of failing:
 
@@ -313,13 +345,16 @@ the fallback is not configured or also fails, the relay answers with the
 original `429`/`503` payload and `Retry-After`.  `/health` reports `max_queue`,
 `queue`, `limit_cooldown_s` and `fallback` state (including `first`).
 
-**Workers-first mode for remote clients.** By default the relay runs the local
-`opencode-cli` first and only uses the fallback gateway when III quota is
-exhausted.  That CLI is an agent rooted at `store/iii.json`'s `work` directory
-(for example `C:\opencode\work`) with `--auto`; prompts coming from another
-device or machine can therefore be answered with that local workspace's
-context.  Set `fallback_first` to route to the Workers AI gateway first and
-keep the CLI only as a secondary lane when the Workers pool is unavailable:
+**Workers-first mode for remote clients.** The default relay now serves III
+through the stateless `direct` transport, so prompts from another device or
+machine carry only their own context.  `fallback_first` is still available to
+route to the Workers AI gateway first and keep III only as a secondary lane
+when the Workers pool is unavailable — useful when the per-IP opencode free
+quota is exhausted, and essential if someone opts into the legacy
+`transport: "cli"` lane: that CLI is an agent rooted at `store/iii.json`'s
+`work` directory (for example `C:\opencode\work`) with `--auto`, so remote
+prompts could be answered with this machine's local workspace context.  Set
+`fallback_first` to prefer the Workers AI gateway:
 
 ```bash
 gretong-py iii set fallback_first true
@@ -378,20 +413,21 @@ closest live model, or to the default model; set `III_STRICT_MODELS=1` to
 answer `404` instead.  That compatibility fallback keeps older clients and
 unsynced combos working while the stored combo is updated.  Upstream limit responses are returned as HTTP 429
 `{"error":{"message":"free usage limit reached or the upstream refused the request","type":"rate_limit_error","code":"rate_limit_exceeded",...}}`
-with a `Retry-After` header (seconds) derived from the CLI's `retryAfterMs`
-when present.  The opencode free-tier quota is counted per egress IP (not per
-account or profile) and all `*-free` models share one bucket; the upstream
-error carries a dynamic `retryAfterMs` until the bucket resets.  The daily
-bucket resets at `00:00 UTC` (`07:00` WIB).  If a profile holds an OAuth
-credential whose quota is exhausted, every route reports
+with a `Retry-After` header (seconds) derived from the upstream `Retry-After`
+header or body `retryAfterMs` when present.  The opencode free-tier quota is
+counted per egress IP (not per account, profile or transport) and all
+`*-free` models share one bucket; the upstream error carries a dynamic
+`Retry-After` / `retryAfterMs` until the bucket resets.  The daily bucket
+resets at `00:00 UTC` (`07:00` WIB).  In legacy `cli` mode, if a profile holds
+an OAuth credential whose quota is exhausted, every route reports
 `free usage limit reached`; pointing `III_PROFILE` at a profile with an empty
 `.local/share/opencode` uses the anonymous per-IP quota instead.  With the
 Psiphon exits healthy and `direct_first` off, requests use those exit IPs
 without spending a direct attempt on an exhausted IP; each failing route is
-cooled down for its own `retryAfterMs` and the engine fails over to the other
+cooled down for its own retry window and the engine fails over to the other
 route.  When every route is cooling, requests fail fast with `429` +
 `Retry-After` (or go to the configured gateway fallback model) instead of
-re-spawning CLI attempts.
+retrying exhausted routes.
 
 Real capacity for high traffic requires either many distinct egress IPs (HTTP
 proxies in `exits` / `exit_file`) or a fallback lane outside the III per-IP
@@ -401,13 +437,14 @@ quota (Workers AI via `iii_fallback_models`, or the relay's
 CLI rejects SOCKS.
 
 `C:\opencode\relay.py` is now a thin launcher for this module: the service
-command (`python C:\opencode\relay.py --port 30200`) and the `III_CLI`,
-`III_PROFILE`, `III_WORK` layout next to the CLI are unchanged.  The launcher
-reuses `~/.gretong` (so the CLI and relay share `store/iii.json` and the model
-cache) and falls back to `C:\opencode\gretong-home` when that directory is not
-writable for the service account.  Restart the relay service once (as
-administrator) to replace the running legacy process and activate the new
-engine/timeout cap.
+command (`python C:\opencode\relay.py --port 30200`) is unchanged, and the
+`III_CLI`, `III_PROFILE`, `III_WORK` layout is still honoured when
+`transport: "cli"` is selected.  The direct default needs none of those.  The
+launcher reuses `~/.gretong` (so the gateway and relay share `store/iii.json`,
+the cooldown state and the model cache) and falls back to
+`C:\opencode\gretong-home` when that directory is not writable for the service
+account.  Restart the relay service once (as administrator) to replace the
+running legacy process and activate the new engine/timeout cap.
 
 ### Combo rotation
 
@@ -512,19 +549,21 @@ outside the gretong home; `sync-nine-router` writes timestamped
 | `GRETONG_MAIL_TIMEOUT` | seconds to wait for confirmation mail (default `120`) |
 | `GRETONG_TEMPAPI_BASE` | base URL of a `/api/v1` temp-mail provider |
 | `GRETONG_SIGNUP_URL` | override sign-up URL (default `https://dash.cloudflare.com/sign-up`) |
-| `III_CLI` | path to the III / opencode CLI (default `C:\opencode\opencode-cli.exe` or `opencode-cli` on PATH) |
-| `III_PROFILE`, `III_WORK` | profile and working directory passed to the CLI |
+| `III_TRANSPORT` | `direct` (default, stateless OpenAI HTTP bridge) or `cli` (legacy agentic `opencode-cli` lane) |
+| `III_DIRECT_USER_AGENT` | `User-Agent` for direct upstream requests (default `opencode/latest/2.2.7/cli`) |
+| `III_CLI` | path to the III / opencode CLI (only used when `transport=cli`; default `C:\opencode\opencode-cli.exe` or `opencode-cli` on PATH) |
+| `III_PROFILE`, `III_WORK` | profile and working directory for the legacy CLI transport |
 | `III_EXITS` | comma-separated exit proxy URLs (default `http://127.0.0.1:8123,http://127.0.0.1:8125`) |
 | `III_TIMEOUT` | per-attempt timeout in seconds (default `300`) |
 | `III_TIMEOUT_CAP` | launcher `C:\opencode\relay.py` clamps `III_TIMEOUT` to this value (default `300`; `0` disables) |
-| `III_MAX_PARALLEL` | concurrent CLI attempts (default `4`) |
-| `III_MAX_QUEUE` | bounded number of requests waiting for a CLI slot (default `64`; `0` rejects immediately when busy) |
+| `III_MAX_PARALLEL` | concurrent upstream attempts (default `4`) |
+| `III_MAX_QUEUE` | bounded number of requests waiting for a slot (default `64`; `0` rejects immediately when busy) |
 | `III_QUEUE_TIMEOUT` | max seconds a request may wait for a slot (default `20`) |
 | `III_LIMIT_COOLDOWN` | fallback cooldown seconds for quota errors without `retryAfterMs` (default `300`) |
 | `III_EXITS_FILE` | path to a file with one HTTP proxy URL per line, merged with `exits` and re-read per request |
 | `III_PERSIST_STATE` | set `0` to disable `store/iii-cooldowns.json` persistence |
 | `III_FALLBACK_URL`, `III_FALLBACK_MODEL`, `III_FALLBACK_TOKEN`, `III_FALLBACK_TIMEOUT` | relay fallback gateway settings when III routes are cooling/exhausted |
-| `III_FALLBACK_FIRST` | relay tries the fallback gateway before the local CLI (Workers-first mode) |
+| `III_FALLBACK_FIRST` | relay tries the fallback gateway before III (Workers-first mode) |
 | `GRETONG_III_FALLBACK` | comma-separated Workers AI `@grt/...` models the gateway tries when III fails |
 | `GRETONG_WORKERS_FALLBACK` | III model (`@grt/iii/<id>`) the gateway tries when a Workers AI request fails and the pool is unavailable |
 | `III_MODELS_URL` | model feed for the dynamic catalog |
@@ -540,7 +579,7 @@ outside the gretong home; `sync-nine-router` writes timestamped
 | `NINEROUTER_DB`, `NINEROUTER_COMBO`, `NINEROUTER_PREFIX` | 9Router sync target overrides (combo default `iii`) |
 
 Settings in `store/iii.json` (written by `gretong iii set KEY VALUE`):
-`enabled`, `cli`, `profile`, `work`, `exits`, `exit_file`, `timeout_s`,
+`enabled`, `transport`, `direct_user_agent`, `cli`, `profile`, `work`, `exits`, `exit_file`, `timeout_s`,
 `max_parallel`, `max_queue`, `queue_timeout_s`, `limit_cooldown_s`,
 `persist_state`, `fallback_base_url`, `fallback_model`, `fallback_token`,
 `fallback_timeout_s`, `fallback_first`, `direct_first`, `direct_cooldown_s`, `exit_cooldown_s`,
@@ -615,11 +654,13 @@ Known differences / limits:
 * `update` prints the upgrade instructions instead of swapping the running
   binary in place.
 * The original TUI is replaced by a lightweight status panel.
-* The III CLI exposes no sampling flags: `temperature`, `max_tokens`/stop are
-  only soft prompt hints on III models; other sampling fields are ignored
-  there (Workers AI forwarding is unchanged).  Tool calling on III models is
-  prompt-emulated and depends on model compliance; tool-enabled streams are
-  buffered before SSE conversion.  See "III parameter support" above.
+* The default `direct` III transport forwards sampling fields and tool calling
+  natively.  Only the opt-in legacy `cli` transport has the old limitations:
+  its `run` command exposes no sampling flags, so `temperature`/`max_tokens`/
+  `stop` are only soft prompt hints and other sampling fields are ignored;
+  tool calling there is prompt-emulated and depends on model compliance, and
+  tool-enabled streams are buffered before SSE conversion.  See
+  "III parameter support" above.
 * Relay bearer auth is optional and off by default; enable it with
   `III_RELAY_TOKEN` after confirming client headers.  A running legacy
   `iii-relay` service needs one administrator restart to load the thin
@@ -656,7 +697,7 @@ src/gretong/
   egress.py     proxies, WARP slots, ipify probes, burn store
   browser.py    Chromium launch + CDP client + DOM helpers
   farmer.py     farm supervisor and sign-up flow
-  iii.py        native III engine: dynamic catalog, routing, CLI streaming
+  iii.py        native III engine: dynamic catalog, routing, stateless direct HTTP + legacy CLI transports
   relay.py      standalone stdlib OpenAI-compatible III relay
   update.py     release feed cache
   redact.py     secret redaction in logs

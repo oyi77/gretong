@@ -1,4 +1,12 @@
-"""Native III engine: free opencode.ai models driven through the III CLI.
+"""Native III engine for free opencode.ai models.
+
+By default requests are bridged statelessly over HTTPS to the upstream
+OpenAI-compatible endpoint (``transport="direct"``): the caller's messages,
+tools and generation options are forwarded verbatim, so remote machines get
+inference with their own context only.  The legacy ``transport="cli"`` lane
+still drives ``opencode-cli.exe`` (an agentic workspace runner rooted at
+``cfg.work`` that injects local agent context and can call local tools) for
+compatibility, but it is opt-in.
 
 The old standalone relay (``C:\\opencode\\relay.py``) hard-coded 12 model
 names and shelled out to ``opencode-cli.exe`` per request through two
@@ -33,8 +41,10 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import uuid
+from email.utils import parsedate_to_datetime
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable
@@ -48,7 +58,14 @@ USER_AGENT = f"gretong/{__version__}"
 III_PREFIX = "@grt/iii/"
 III_ROOT = "@grt/iii"
 DEFAULT_MODELS_URL = "https://opencode.ai/inference/openai/v1/models"
+DEFAULT_CHAT_URL = "https://opencode.ai/inference/openai/v1/chat/completions"
 DEFAULT_EXITS = ["http://127.0.0.1:8123", "http://127.0.0.1:8125"]
+# The opencode.ai inference gateway rejects generic clients at the edge; this
+# is the User-Agent the official opencode CLI sends.  It is a plain HTTP
+# header (no account, token or local state is involved).
+DIRECT_USER_AGENT = "opencode/latest/2.2.7/cli"
+TRANSPORTS = ("direct", "cli")
+MAX_ERROR_BODY = 65536
 
 
 def canonical_iii(model_id: str) -> str:
@@ -209,7 +226,13 @@ def _bool_env(name: str) -> bool | None:
 
 @dataclass
 class IiiConfig:
-    enabled: bool | None = None          # None = auto (enabled when the CLI exists)
+    enabled: bool | None = None          # None = auto (enabled when the transport is usable)
+    # ``direct`` is the stateless OpenAI-compatible HTTP bridge: messages,
+    # tools and generation options are forwarded verbatim to the upstream
+    # inference endpoint.  ``cli`` is the legacy opencode-cli agent lane, which
+    # runs inside a local workspace and injects local agent context.
+    transport: str = "direct"
+    direct_user_agent: str = ""
     cli: str = ""
     profile: str = ""
     work: str = ""
@@ -273,6 +296,9 @@ class IiiConfig:
         if "enabled" in raw:
             value = raw.get("enabled")
             cfg.enabled = None if value is None else bool(value)
+        transport = str(raw.get("transport") or "direct").strip().lower()
+        cfg.transport = transport if transport in TRANSPORTS else "direct"
+        cfg.direct_user_agent = str(raw.get("direct_user_agent") or "")
         cfg.cli = str(raw.get("cli") or "")
         cfg.profile = str(raw.get("profile") or "")
         cfg.work = str(raw.get("work") or "")
@@ -306,6 +332,11 @@ class IiiConfig:
                 setattr(cfg, key, [str(x).strip() for x in raw[key] if str(x).strip()])
 
         # Environment overrides (same names as the legacy relay where possible).
+        if os.environ.get("III_TRANSPORT"):
+            transport = os.environ["III_TRANSPORT"].strip().lower()
+            cfg.transport = transport if transport in TRANSPORTS else "direct"
+        if os.environ.get("III_DIRECT_USER_AGENT"):
+            cfg.direct_user_agent = os.environ["III_DIRECT_USER_AGENT"]
         if os.environ.get("III_CLI"):
             cfg.cli = os.environ["III_CLI"]
         if os.environ.get("III_PROFILE"):
@@ -408,12 +439,17 @@ class IiiConfig:
     @property
     def effective_enabled(self) -> bool:
         if self.enabled is None:
-            return self.cli_exists
+            # The direct HTTP bridge needs no CLI binary or local workspace.
+            if self.transport == "cli":
+                return self.cli_exists
+            return True
         return bool(self.enabled)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "enabled": self.enabled,
+            "transport": self.transport,
+            "direct_user_agent": self.direct_user_agent,
             "cli": self.cli,
             "profile": self.profile,
             "work": self.work,
@@ -1358,6 +1394,264 @@ def _kill(proc: asyncio.subprocess.Process) -> None:
         pass
 
 
+# ------------------------------------------------------- direct HTTP transport
+def direct_chat_url(cfg: IiiConfig) -> str:
+    """Upstream chat-completions URL derived from the configured model feed."""
+    url = str(getattr(cfg, "models_url", "") or "").strip()
+    if url.endswith("/models"):
+        return url[: -len("/models")] + "/chat/completions"
+    return DEFAULT_CHAT_URL
+
+
+def _direct_opener(proxy: str | None) -> urllib.request.OpenerDirector:
+    # ProxyHandler({}) explicitly disables ambient HTTP(S)_PROXY env vars for
+    # the direct route, so ``direct_first`` really means direct.
+    if proxy:
+        return urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _direct_headers(cfg: IiiConfig, stream: bool) -> dict[str, str]:
+    return {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream" if stream else "application/json",
+        "Authorization": "Bearer public",
+        "User-Agent": (cfg.direct_user_agent or DIRECT_USER_AGENT),
+        "x-opencode-client": "cli",
+    }
+
+
+def _retry_after_header_seconds(headers: Any) -> float | None:
+    try:
+        raw = headers.get("Retry-After") if headers is not None else None
+    except Exception:
+        raw = None
+    if not raw:
+        return None
+    text = str(raw).strip()
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(text)
+        if when.tzinfo is None:
+            from datetime import timezone
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0.0, when.timestamp() - time.time())
+    except Exception:
+        return None
+
+
+def _http_error_text(status: Any, headers: Any, raw_body: Any) -> str:
+    """Build an engine error string (with quota/status metadata) from an HTTP error."""
+    try:
+        text = raw_body.decode("utf-8", "replace") if isinstance(raw_body, (bytes, bytearray)) else str(raw_body or "")
+    except Exception:
+        text = ""
+    message = ""
+    kind = ""
+    retry_ms: float | None = None
+    try:
+        data = json.loads(text)
+    except Exception:
+        data = None
+    if isinstance(data, dict):
+        err = data.get("error")
+        if isinstance(err, dict):
+            message = str(err.get("message") or err.get("type") or "")
+            kind = str(err.get("type") or err.get("code") or "")
+            for key in ("retryAfterMs", "retry_after_ms"):
+                if err.get(key) is not None:
+                    try:
+                        retry_ms = float(err.get(key))
+                    except (TypeError, ValueError):
+                        pass
+                    break
+        elif isinstance(err, str):
+            message = err
+        if not message:
+            message = str(data.get("message") or data.get("detail") or "")
+        if retry_ms is None:
+            for key in ("retryAfterMs", "retry_after_ms"):
+                if data.get(key) is not None:
+                    try:
+                        retry_ms = float(data.get(key))
+                    except (TypeError, ValueError):
+                        pass
+                    break
+    if not message:
+        message = " ".join(text.split())[:300] or f"HTTP {status}"
+    header_s = _retry_after_header_seconds(headers)
+    if header_s is not None and header_s > 0:
+        header_ms = header_s * 1000.0
+        retry_ms = max(retry_ms or 0.0, header_ms) or None
+    low_kind = kind.lower()
+    low_text = text.lower()
+    if not kind and (status == 429 or "freeusagelimiterror" in low_text or "free usage limit" in low_text):
+        kind = "free-limit"
+    elif any(token in low_kind for token in ("freelimit", "free-limit", "free_usage")):
+        kind = "free-limit"
+    elif any(token in low_kind for token in ("ratelimit", "rate-limit", "rate_limit", "quota")):
+        kind = "rate-limit"
+    return _encode_error_meta(message, status=status, retry_after_ms=retry_ms, kind=kind)
+
+
+def _direct_body(payload: dict[str, Any], model_id: str, stream: bool) -> dict[str, Any]:
+    """Forward the caller's OpenAI request verbatim, only pinning model/stream.
+
+    Nothing from the local machine is added: no workspace path, no agent
+    prompt, no tool definitions beyond what the caller sent, no CLI session.
+    """
+    body = dict(payload or {})
+    body["model"] = model_id
+    body["stream"] = bool(stream)
+    if stream:
+        if body.get("stream_options") is None:
+            body["stream_options"] = {"include_usage": True}
+    else:
+        body.pop("stream_options", None)
+    if not isinstance(body.get("messages"), list):
+        body["messages"] = []
+    return body
+
+
+def _parse_direct_json_response(raw: bytes, status: int) -> tuple[dict[str, Any] | None, str]:
+    try:
+        data = json.loads(raw.decode("utf-8", "replace"))
+    except Exception:
+        return None, _encode_error_meta("upstream returned invalid JSON", status=status, kind="invalid-response")
+    if not isinstance(data, dict):
+        return None, _encode_error_meta("upstream returned invalid JSON", status=status, kind="invalid-response")
+    if data.get("error") and not data.get("choices"):
+        return None, _http_error_text(status, None, raw)
+    if not isinstance(data.get("choices"), list):
+        return None, _encode_error_meta("upstream returned no choices", status=status, kind="invalid-response")
+    return data, ""
+
+
+def _direct_post_json_sync(cfg: IiiConfig, body_bytes: bytes, proxy: str | None) -> tuple[dict[str, Any] | None, str]:
+    url = direct_chat_url(cfg)
+    req = urllib.request.Request(url, data=body_bytes, headers=_direct_headers(cfg, stream=False), method="POST")
+    opener = _direct_opener(proxy)
+    try:
+        resp = opener.open(req, timeout=float(cfg.timeout_s))
+    except urllib.error.HTTPError as err:
+        try:
+            raw = err.read(MAX_ERROR_BODY)
+        except Exception:
+            raw = b""
+        return None, _http_error_text(err.code, err.headers, raw)
+    except Exception as err:
+        return None, f"{err.__class__.__name__}: {str(err)[:250]}"
+    try:
+        try:
+            raw = resp.read()
+            status = int(getattr(resp, "status", 200) or 200)
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+    except Exception as err:
+        return None, f"{err.__class__.__name__}: {str(err)[:250]}"
+    return _parse_direct_json_response(raw, status)
+
+
+def _direct_message_text(data: dict[str, Any] | None) -> str:
+    if not isinstance(data, dict):
+        return ""
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return ""
+    message = choices[0].get("message")
+    if not isinstance(message, dict):
+        return ""
+    content = message.get("content")
+    if isinstance(content, list):
+        return "".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+    return str(content or "")
+
+
+def _sse_json(payload: dict[str, Any]) -> bytes:
+    return ("data: " + json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n\n").encode("utf-8")
+
+
+def _is_client_error_text(text: str) -> bool:
+    """Request-shape errors (bad payload/model) should not cool down a route."""
+    status = _parse_error_meta(text).get("status", "")
+    return status in ("400", "404", "413", "422")
+
+
+class _DirectStreamSession:
+    """One HTTPS attempt read on a worker thread, exposed as an asyncio queue."""
+
+    def __init__(self, cfg: IiiConfig, body_bytes: bytes, proxy: str | None) -> None:
+        self.cfg = cfg
+        self.body_bytes = body_bytes
+        self.proxy = proxy
+        self.q: asyncio.Queue = asyncio.Queue()
+        self.resp: Any = None
+        self.closed = False
+        self.task: asyncio.Task | None = None
+        self.loop = asyncio.get_running_loop()
+
+    def start(self) -> None:
+        self.task = asyncio.create_task(asyncio.to_thread(self._run))
+
+    def _put(self, kind: str, value: Any = None) -> None:
+        try:
+            self.loop.call_soon_threadsafe(self.q.put_nowait, (kind, value))
+        except Exception:
+            pass
+
+    def _run(self) -> None:
+        resp = None
+        try:
+            req = urllib.request.Request(
+                direct_chat_url(self.cfg), data=self.body_bytes,
+                headers=_direct_headers(self.cfg, stream=True), method="POST",
+            )
+            resp = _direct_opener(self.proxy).open(req, timeout=float(self.cfg.timeout_s))
+            self.resp = resp
+            self._put("open", int(getattr(resp, "status", 200) or 200))
+            while not self.closed:
+                raw = resp.readline()
+                if not raw:
+                    break
+                self._put("line", raw)
+        except urllib.error.HTTPError as err:
+            try:
+                raw = err.read(MAX_ERROR_BODY)
+            except Exception:
+                raw = b""
+            self._put("http_error", _http_error_text(err.code, err.headers, raw))
+        except Exception as err:
+            if not self.closed:
+                self._put("exc", f"{err.__class__.__name__}: {str(err)[:250]}")
+        finally:
+            try:
+                if resp is not None:
+                    resp.close()
+            except Exception:
+                pass
+            self._put("end")
+
+    async def aclose(self) -> None:
+        self.closed = True
+        resp = self.resp
+        if resp is not None:
+            try:
+                await asyncio.to_thread(resp.close)
+            except Exception:
+                pass
+        if self.task is not None and not self.task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(self.task), timeout=3.0)
+            except Exception:
+                pass
+
+
 # ------------------------------------------------------------------ engine
 @dataclass
 class IiiResult:
@@ -1516,6 +1810,9 @@ class IiiEngine:
     ) -> None:
         self.catalog = catalog or IiiCatalog()
         self.config_loader = config_loader or IiiConfig.load
+        # An injected attempt_fn keeps the legacy prompt/CLI orchestration path
+        # (used by tests and embedders); otherwise the transport decides.
+        self._custom_attempt = attempt_fn is not None
         self.attempt_fn = attempt_fn or run_cli_attempt
         self._cooldowns: dict[str, float] = {}
         self._cooldown_reasons: dict[str, str] = {}
@@ -1527,6 +1824,22 @@ class IiiEngine:
         self._state_loaded = False
         self._probe_cache: dict[str, tuple[float, bool]] = {}
         self.stats = {"requests": 0, "ok": 0, "failed": 0, "active": 0, "attempts": 0}
+
+    def _uses_direct(self, cfg: IiiConfig) -> bool:
+        return cfg.transport != "cli" and not self._custom_attempt
+
+    async def _direct_attempt_json(
+        self, cfg: IiiConfig, model_id: str, payload: dict[str, Any], proxy: str | None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        body = _direct_body(payload, model_id, stream=False)
+        data = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(_direct_post_json_sync, cfg, data, proxy),
+                timeout=float(cfg.timeout_s) + 5.0,
+            )
+        except asyncio.TimeoutError:
+            return None, f"timeout after {cfg.timeout_s}s"
 
     def _semaphore(self, cfg: IiiConfig) -> asyncio.Semaphore:
         limit = max(1, int(cfg.max_parallel or 1))
@@ -1779,6 +2092,20 @@ class IiiEngine:
         model_id = self.catalog.resolve_id(public_model)
         if not model_id:
             raise IiiError(f"model {public_model} is not in the III catalog")
+        if self._uses_direct(cfg):
+            # Stateless bridge: forward the caller's OpenAI request as-is.
+            self.stats["requests"] += 1
+            request_payload = payload if isinstance(payload, dict) else {}
+            if not isinstance(request_payload.get("messages"), list):
+                self.stats["failed"] += 1
+                raise IiiError(_encode_error_meta("messages must be a list", status=400, kind="invalid-request"))
+            plan = await self._usable_plan(cfg)
+            if not plan:
+                self.stats["failed"] += 1
+                raise self._cooling_error(cfg)
+            if stream:
+                return await self._complete_direct_stream(cfg, public_model, model_id, request_payload, plan)
+            return await self._complete_direct_json(cfg, public_model, model_id, request_payload, plan)
         messages = payload.get("messages") if isinstance(payload, dict) else None
         specs = normalize_tools(payload.get("tools") if isinstance(payload, dict) else None)
         choice = payload.get("tool_choice") if isinstance(payload, dict) else None
@@ -1819,6 +2146,217 @@ class IiiEngine:
             return completion
         finally:
             prepared.cleanup()
+
+    async def _complete_direct_json(
+        self, cfg: IiiConfig, public_model: str, model_id: str, payload: dict[str, Any],
+        plan: list[str | None],
+    ) -> IiiCompletion:
+        errors: list[str] = []
+        client_error = ""
+        try:
+            sem = await self._acquire_slot(cfg)
+        except IiiError:
+            self.stats["failed"] += 1
+            raise
+        self.stats["active"] += 1
+        try:
+            for proxy in plan:
+                self.stats["attempts"] += 1
+                data, error = await self._direct_attempt_json(cfg, model_id, payload, proxy)
+                if data is not None:
+                    self._mark_success(proxy, cfg)
+                    self.stats["ok"] += 1
+                    data = dict(data)
+                    data["model"] = public_model
+                    if "id" not in data:
+                        data["id"] = "chatcmpl-" + uuid.uuid4().hex[:24]
+                    if "object" not in data:
+                        data["object"] = "chat.completion"
+                    return IiiCompletion(stream=False, data=data, model=public_model)
+                if _is_client_error_text(error):
+                    client_error = error
+                    errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error)}")
+                    break
+                self._mark_failure(
+                    cfg, proxy, error,
+                    retry_after=_limit_wait(error, cfg.limit_cooldown_s),
+                )
+                errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error)}")
+        finally:
+            self.stats["active"] -= 1
+            sem.release()
+        self.stats["failed"] += 1
+        if client_error:
+            raise IiiError(client_error)
+        raise self._aggregate_error(cfg, errors)
+
+    async def _direct_stream_events(
+        self, cfg: IiiConfig, session: _DirectStreamSession, public_model: str,
+    ) -> AsyncIterator[tuple[str, Any]]:
+        """Normalise one upstream SSE response into ``chunk``/``error``/``done``."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + float(cfg.timeout_s)
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                yield ("error", f"timeout after {cfg.timeout_s}s")
+                return
+            try:
+                kind, value = await asyncio.wait_for(session.q.get(), timeout=remaining)
+            except asyncio.TimeoutError:
+                yield ("error", f"timeout after {cfg.timeout_s}s")
+                return
+            if kind in ("http_error", "exc"):
+                yield ("error", str(value or "upstream stream failed"))
+                return
+            if kind == "end":
+                yield ("done", None)
+                return
+            if kind != "line":
+                continue
+            line = (
+                value.decode("utf-8", "replace").strip()
+                if isinstance(value, (bytes, bytearray)) else str(value).strip()
+            )
+            if not line or line.startswith(":"):
+                continue
+            if not line.lower().startswith("data:"):
+                continue
+            payload_text = line[5:].strip()
+            if payload_text == "[DONE]":
+                yield ("done", None)
+                return
+            try:
+                obj = json.loads(payload_text)
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if obj.get("error") and not obj.get("choices"):
+                err = obj.get("error")
+                if isinstance(err, dict):
+                    message = str(err.get("message") or err.get("type") or "upstream stream error")
+                    ekind = str(err.get("type") or err.get("code") or "")
+                    retry_ms = err.get("retryAfterMs")
+                    status = 429 if ("limit" in (ekind + message).lower() or "quota" in message.lower()) else None
+                else:
+                    message, ekind, retry_ms, status = str(err), "", None, None
+                yield ("error", _encode_error_meta(message, status=status, retry_after_ms=retry_ms, kind=ekind))
+                return
+            obj["model"] = public_model
+            yield ("chunk", obj)
+
+    async def _complete_direct_stream(
+        self, cfg: IiiConfig, public_model: str, model_id: str, payload: dict[str, Any],
+        plan: list[str | None],
+    ) -> IiiCompletion:
+        errors: list[str] = []
+        client_error = ""
+        try:
+            sem = await self._acquire_slot(cfg)
+        except IiiError:
+            self.stats["failed"] += 1
+            raise
+        handed_off = False
+        try:
+            for proxy in plan:
+                self.stats["attempts"] += 1
+                body = _direct_body(payload, model_id, stream=True)
+                body_bytes = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                session = _DirectStreamSession(cfg, body_bytes, proxy)
+                gen: AsyncIterator[tuple[str, Any]] | None = None
+                first_chunk: dict[str, Any] | None = None
+                error = ""
+                try:
+                    session.start()
+                    gen = self._direct_stream_events(cfg, session, public_model)
+                    async for kind, value in gen:
+                        if kind == "chunk":
+                            first_chunk = value
+                            break
+                        if kind == "error":
+                            error = str(value)
+                            break
+                        if kind == "done":
+                            error = error or "empty answer"
+                            break
+                except Exception as exc:
+                    error = error or f"{exc.__class__.__name__}: {exc}"
+                except BaseException:
+                    if gen is not None:
+                        try:
+                            await gen.aclose()
+                        except Exception:
+                            pass
+                    await session.aclose()
+                    raise
+                if first_chunk is None:
+                    if gen is not None:
+                        try:
+                            await gen.aclose()
+                        except Exception:
+                            pass
+                    await session.aclose()
+                    if _is_client_error_text(error):
+                        client_error = error
+                        errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error)}")
+                        break
+                    self._mark_failure(
+                        cfg, proxy, error or "empty answer",
+                        retry_after=_limit_wait(error, cfg.limit_cooldown_s),
+                    )
+                    errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error or 'empty answer')}")
+                    continue
+                # First upstream chunk arrived: commit to this route and stream.
+                self._mark_success(proxy, cfg)
+                self.stats["ok"] += 1
+                self.stats["active"] += 1
+                assert gen is not None
+                chunk0 = first_chunk
+                stream_gen = gen
+                stream_session = session
+
+                async def sse() -> AsyncIterator[bytes]:
+                    try:
+                        yield _sse_json(chunk0)
+                        stream_error = ""
+                        async for kind, value in stream_gen:
+                            if kind == "chunk" and isinstance(value, dict):
+                                yield _sse_json(value)
+                            elif kind == "error":
+                                stream_error = str(value)
+                            elif kind == "done":
+                                break
+                        if stream_error:
+                            yield _sse_json({
+                                "error": {
+                                    "type": "upstream_unavailable",
+                                    "code": "III_STREAM_FAILED",
+                                    "message": stream_error,
+                                }
+                            })
+                        else:
+                            yield b"data: [DONE]\n\n"
+                    finally:
+                        try:
+                            await stream_gen.aclose()
+                        except Exception:
+                            pass
+                        await stream_session.aclose()
+                        self.stats["active"] -= 1
+                        sem.release()
+
+                handed_off = True
+                return IiiCompletion(stream=True, chunks=sse(), model=public_model)
+        except BaseException:
+            if not handed_off:
+                sem.release()
+            raise
+        sem.release()
+        self.stats["failed"] += 1
+        if client_error:
+            raise IiiError(client_error)
+        raise self._aggregate_error(cfg, errors)
 
     async def _complete_json(
         self, cfg: IiiConfig, public_model: str, model_id: str, prompt: str,
@@ -1986,6 +2524,9 @@ class IiiEngine:
         catalog_info = self.catalog.describe()
         return {
             "enabled": cfg.effective_enabled,
+            "transport": "cli" if not self._uses_direct(cfg) else "direct",
+            "chat_url": direct_chat_url(cfg),
+            "direct_user_agent": cfg.direct_user_agent or DIRECT_USER_AGENT,
             "cli": cfg.cli,
             "cli_exists": cfg.cli_exists,
             "profile": cfg.profile,
@@ -2021,8 +2562,38 @@ class IiiEngine:
                 "proxy": proxy,
                 "duration_s": 0.0,
             }
-        prompt = build_prompt([{"role": "user", "content": "say ok"}])
         started = time.time()
+        if self._uses_direct(cfg):
+            payload = {"messages": [{"role": "user", "content": "say ok"}]}
+            result = IiiResult(text="", error="no route available")
+            if proxy is not None:
+                data, error = await self._direct_attempt_json(cfg, model_id, payload, proxy)
+                text = _direct_message_text(data)
+                result = IiiResult(text=text, error="" if text else (error or "empty answer"), proxy=proxy)
+            else:
+                plan = await self._usable_plan(cfg)
+                for candidate in plan:
+                    self.stats["attempts"] += 1
+                    data, error = await self._direct_attempt_json(cfg, model_id, payload, candidate)
+                    text = _direct_message_text(data)
+                    if text:
+                        self._mark_success(candidate, cfg)
+                        result = IiiResult(text=text, proxy=candidate)
+                        break
+                    self._mark_failure(
+                        cfg, candidate, error or "empty answer",
+                        retry_after=_limit_wait(error, cfg.limit_cooldown_s),
+                    )
+                    result = IiiResult(text="", error=error or "empty answer", proxy=candidate)
+            return {
+                "ok": bool(result.text),
+                "text": result.text,
+                "error": result.error,
+                "model": model_id,
+                "proxy": result.proxy,
+                "duration_s": round(time.time() - started, 2),
+            }
+        prompt = build_prompt([{"role": "user", "content": "say ok"}])
         if proxy is not None:
             result = await self._consume(cfg, prompt, model_id, proxy)
         else:
@@ -2200,6 +2771,18 @@ def classify_iii_error(exc: Exception | str) -> tuple[int, str, str, str, float 
             "rate_limit_error",
             "free usage limit reached or the upstream refused the request",
             float(retry_after) if retry_after is not None else 300.0,
+        )
+    if not getattr(exc, "limit", False) and _is_client_error_text(detail):
+        try:
+            upstream_status = int(_parse_error_meta(detail).get("status") or 400)
+        except (TypeError, ValueError):
+            upstream_status = 400
+        return (
+            upstream_status,
+            "invalid_request",
+            "invalid_request_error",
+            "the III upstream rejected the request",
+            retry_after,
         )
     if "disabled" in low:
         return 503, "iii_disabled", "service_unavailable", "the III engine is disabled", retry_after

@@ -42,10 +42,9 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from . import __version__
-from .config import Config
+from .config import PASSTHROUGH_HEADER, PASSTHROUGH_VALUE, Config
 from .iii import IiiCatalog, IiiConfig, IiiEngine, IiiError, IiiRuntime, classify_iii_error
 from .paths import ensure_home, logs_dir
-from .prompts import apply_to_messages
 
 MAX_BODY = 32 * 1024 * 1024
 _FILE_LOGGER: logging.Logger | None = None
@@ -87,17 +86,16 @@ def _compact(payload: Any) -> bytes:
 
 
 def prepare_payload(body: dict[str, Any]) -> dict[str, Any]:
-    """Keep only what the III CLI needs, applying gretong prompt modes."""
+    """Forward the caller's request verbatim (context included).
+
+    Local system-prompt modes (``caveman``/``rtk``/``ponytail``) are a gateway
+    preference for local clients and are deliberately *not* applied here:
+    a remote caller's messages are its own context and must not be rewritten.
+    """
     messages = body.get("messages")
     if not isinstance(messages, list):
         messages = []
-    try:
-        cfg = Config.load()
-        messages = apply_to_messages(
-            messages, caveman=cfg.caveman, rtk=cfg.rtk, ponytail=cfg.ponytail
-        )
-    except Exception:
-        pass
+    messages = [dict(m) if isinstance(m, dict) else m for m in messages]
     if not messages:
         messages = [{"role": "user", "content": ""}]
     out: dict[str, Any] = {"messages": messages}
@@ -638,6 +636,7 @@ class RelayHandler(BaseHTTPRequestHandler):
             "Content-Type": "application/json",
             "Accept": "text/event-stream" if stream else "application/json",
             "User-Agent": f"gretong-relay/{__version__}",
+            PASSTHROUGH_HEADER: PASSTHROUGH_VALUE,
         }
         token = (cfg.fallback_token or "").strip()
         if token:

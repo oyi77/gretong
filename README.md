@@ -347,7 +347,10 @@ original `429`/`503` payload and `Retry-After`.  `/health` reports `max_queue`,
 
 **Workers-first mode for remote clients.** The default relay now serves III
 through the stateless `direct` transport, so prompts from another device or
-machine carry only their own context.  `fallback_first` is still available to
+machine carry only their own context — the relay never applies this machine's
+`caveman`/`rtk`/`ponytail` prompt modes to relayed requests, and marks
+gateway fallbacks as passthrough so the gateway does not add them either.
+`fallback_first` is still available to
 route to the Workers AI gateway first and keep III only as a secondary lane
 when the Workers pool is unavailable — useful when the per-IP opencode free
 quota is exhausted, and essential if someone opts into the legacy
@@ -485,6 +488,15 @@ Error contract (same as v1.0.3, JSON bodies are served as `text/plain`):
 directives (`off`, `lite`, `full`, `ultra`; `rtk` is boolean).  The directive
 is appended to the system message or inserted as a new system message before
 the request goes upstream.
+
+These modes are local gateway preferences: they apply to requests sent
+directly to the gateway.  Requests arriving through the standalone relay are
+forwarded with **passthrough context** — the caller's own messages (system,
+user, assistant, tool) are sent unchanged, and when the relay falls back to a
+sibling gateway it marks the request with the internal `X-Gretong-Context:
+passthrough` header so the gateway does not inject its local prompt modes
+either.  A remote caller's context therefore never mixes with this machine's
+system prompt or workspace.
 
 ## Configuration and files
 

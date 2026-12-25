@@ -34,7 +34,7 @@ from gretong.iii import (  # noqa: E402
 )
 from gretong.paths import ensure_home  # noqa: E402
 from gretong.relay import RelayServer, fallback_endpoint  # noqa: E402
-from gretong.server import Gateway, GatewayError, create_app  # noqa: E402
+from gretong.server import GATEWAY_KEY, Gateway, GatewayError, create_app  # noqa: E402
 from gretong.upstream import Completion, Upstream, UpstreamError, UpstreamFailure  # noqa: E402
 from gretong.vault import Account, Pool  # noqa: E402
 
@@ -891,6 +891,133 @@ class DirectTransportTests(ReliabilityBase, unittest.IsolatedAsyncioTestCase):
                 health = json.loads(resp.read())
             self.assertEqual(health["transport"], "direct")
             self.assertTrue(health["ok"])
+        finally:
+            relay.shutdown()
+            relay.server_close()
+            thread.join(timeout=5)
+            relay.stop_loop()
+
+    async def test_relay_context_is_passthrough_not_local_prompts(self) -> None:
+        # The machine is configured with local prompt modes; remote callers
+        # through the relay must still get only their own messages.
+        cfg = Config(
+            farming_enabled=False, caveman="full", rtk=True, ponytail="full",
+            workers_fallback_model="",
+        )
+        cfg.save()
+        Catalog().seed()
+        iii_cfg = IiiConfig(
+            enabled=True, transport="direct", exits=[], timeout_s=5,
+            persist_state=False, models_url="http://127.0.0.1:1/v1/models",
+            fallback_first=True, fallback_base_url="http://127.0.0.1:1/v1",
+            fallback_model="@grt/qwen3.8-27b",
+        )
+        iii_cfg.save()
+        catalog = self._catalog(iii_cfg)
+        engine = IiiEngine(catalog, config_loader=lambda: iii_cfg)
+        runtime = IiiRuntime(catalog=catalog, engine=engine)
+        gw = Gateway(cfg, runtime)
+        seen: list[dict[str, Any]] = []
+
+        async def fake_upstream(payload, names, stream=False):
+            seen.append(payload)
+            return Completion(data={
+                "id": "local", "object": "chat.completion", "model": names[0],
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }, stream=False)
+
+        gw.upstream.complete = fake_upstream  # type: ignore[method-assign]
+        app = create_app(cfg, runtime)
+        app[GATEWAY_KEY].upstream.complete = fake_upstream  # type: ignore[method-assign]
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            messages = [
+                {"role": "system", "content": "remote system prompt"},
+                {"role": "user", "content": "remote user question"},
+            ]
+            # Local gateway request gets the configured prompt modes.
+            r = await client.post("/v1/chat/completions", json={
+                "model": "@grt/qwen3.8-27b", "messages": messages,
+            })
+            self.assertEqual(r.status, 200)
+            local_msgs = seen[-1]["messages"]
+            self.assertEqual(local_msgs[0]["role"], "system")
+            self.assertIn("remote system prompt", local_msgs[0]["content"])
+            self.assertIn("telegraphically", local_msgs[0]["content"])
+            self.assertIn("minimal, boring code", local_msgs[0]["content"])
+
+            # Relay-forwarded request carries its own context only.
+            r = await client.post("/v1/chat/completions", headers={
+                "X-Gretong-Context": "passthrough",
+            }, json={"model": "@grt/qwen3.8-27b", "messages": messages})
+            self.assertEqual(r.status, 200)
+            self.assertEqual(seen[-1]["messages"], messages)
+
+            r = await client.post("/v1/messages", headers={
+                "X-Gretong-Context": "passthrough",
+            }, json={
+                "model": "@grt/qwen3.8-27b", "max_tokens": 32,
+                "system": "anthropic remote system",
+                "messages": [{"role": "user", "content": "anthropic remote question"}],
+            })
+            self.assertEqual(r.status, 200)
+            anth_msgs = seen[-1]["messages"]
+            self.assertEqual(anth_msgs[0], {"role": "system", "content": "anthropic remote system"})
+            self.assertEqual(anth_msgs[1], {"role": "user", "content": "anthropic remote question"})
+            self.assertNotIn("telegraphically", json.dumps(anth_msgs))
+        finally:
+            await client.close()
+
+    async def test_relay_fallback_forwards_passthrough_header(self) -> None:
+        cfg = Config(farming_enabled=False, caveman="full", ponytail="full")
+        cfg.save()
+        received: list[dict[str, Any]] = []
+
+        def respond(handler: BaseHTTPRequestHandler, body: dict[str, Any], requests: list[Any]) -> None:
+            requests.append({"path": handler.path, "headers": {k.lower(): v for k, v in handler.headers.items()}, "body": body})
+            _send_json(handler, 200, {
+                "id": "fb", "object": "chat.completion", "model": body.get("model"),
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "gateway-ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            })
+
+        base, requests = self._mock(lambda h, b, r: respond(h, b, received))
+        iii_cfg = IiiConfig(
+            enabled=True, transport="direct", exits=[], timeout_s=5,
+            persist_state=False, models_url=base + "/v1/models",
+            fallback_first=True, fallback_base_url=base + "/v1",
+            fallback_model="@grt/qwen3.8-27b",
+        )
+        iii_cfg.save()
+        catalog = self._catalog(iii_cfg)
+        engine = IiiEngine(catalog, config_loader=lambda: iii_cfg)
+        relay = RelayServer(("127.0.0.1", 0), IiiRuntime(catalog=catalog, engine=engine))
+        relay.start_loop()
+        thread = threading.Thread(target=relay.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        relay_base = f"http://127.0.0.1:{relay.server_address[1]}"
+        try:
+            import urllib.request
+
+            messages = [
+                {"role": "system", "content": "remote system"},
+                {"role": "user", "content": "remote question"},
+            ]
+            req = urllib.request.Request(
+                relay_base + "/v1/chat/completions",
+                data=json.dumps({"model": BIG, "messages": messages}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            status, body = await asyncio.to_thread(
+                lambda: (lambda resp: (resp.status, resp.read()))(urllib.request.urlopen(req, timeout=15))
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["choices"][0]["message"]["content"], "gateway-ok")
+            self.assertEqual(received[-1]["headers"].get("x-gretong-context"), "passthrough")
+            self.assertEqual(received[-1]["body"]["messages"], messages)
+            self.assertNotIn("telegraphically", json.dumps(received[-1]["body"]))
         finally:
             relay.shutdown()
             relay.server_close()

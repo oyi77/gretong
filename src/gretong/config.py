@@ -12,6 +12,12 @@ from typing import Any
 
 from .paths import ensure_home, logs_dir, store_dir
 
+# Internal marker used when the relay forwards a remote caller's request to a
+# sibling gateway: the caller's messages are the whole context, so the gateway
+# must not fold in this machine's local prompt modes.
+PASSTHROUGH_HEADER = "X-Gretong-Context"
+PASSTHROUGH_VALUE = "passthrough"
+
 
 @dataclass
 class Combo:

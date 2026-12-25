@@ -652,6 +652,21 @@ class RelayTests(unittest.TestCase):
         self.assertEqual(payload["messages"], [{"role": "user", "content": "hello"}])
         self.assertEqual(prepare_payload({"messages": []})["messages"], [{"role": "user", "content": ""}])
 
+    def test_prepare_payload_does_not_inject_local_prompt_modes(self) -> None:
+        cfg = Config.load()
+        cfg.caveman = "full"
+        cfg.rtk = True
+        cfg.ponytail = "full"
+        cfg.save()
+        messages = [
+            {"role": "system", "content": "remote system"},
+            {"role": "user", "content": "remote question"},
+        ]
+        payload = prepare_payload({"messages": messages, "temperature": 0.2})
+        self.assertEqual(payload["messages"], messages)
+        self.assertEqual(payload["temperature"], 0.2)
+        self.assertNotIn("telegraphically", json.dumps(payload))
+
 
 class GatewayTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:

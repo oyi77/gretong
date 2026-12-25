@@ -15,7 +15,7 @@ from aiohttp import web
 from . import __version__
 from .catalog import Catalog, PREFIX
 from .combos import ComboRouter, combo_public_name, find_combo
-from .config import Config, diag_log
+from .config import PASSTHROUGH_HEADER, PASSTHROUGH_VALUE, Config, diag_log
 from .farmer import Farmer
 from .iii import (
     IiiError,
@@ -277,7 +277,16 @@ class Gateway:
             return _text(400, "invalid JSON body")
         return body
 
-    def _prepare_upstream_payload(self, body: dict[str, Any], cfg: Config) -> dict[str, Any]:
+    @staticmethod
+    def _is_passthrough(request: web.Request) -> bool:
+        return request.headers.get(PASSTHROUGH_HEADER, "").strip().lower() == PASSTHROUGH_VALUE
+
+    def _prepare_upstream_payload(
+        self, body: dict[str, Any], cfg: Config, passthrough: bool = False,
+    ) -> dict[str, Any]:
+        if passthrough:
+            # Context forwarded by the relay: keep the caller's messages intact.
+            return build_payload(body)
         return build_payload(body, caveman=cfg.caveman, rtk=cfg.rtk, ponytail=cfg.ponytail)
 
     async def handle_chat(self, request: web.Request) -> web.StreamResponse:
@@ -289,7 +298,7 @@ class Gateway:
             return _text(400, "missing model")
         cfg = self.config()
         stream = bool(body.get("stream"))
-        payload = self._prepare_upstream_payload(body, cfg)
+        payload = self._prepare_upstream_payload(body, cfg, passthrough=self._is_passthrough(request))
         started = time.time()
         try:
             result = await self.execute(model, payload, stream=stream)
@@ -338,7 +347,7 @@ class Gateway:
             return _text(400, "missing model")
         cfg = self.config()
         stream = bool(body.get("stream"))
-        payload = anthropic_to_openai(body, cfg)
+        payload = anthropic_to_openai(body, cfg, passthrough=self._is_passthrough(request))
         started = time.time()
         try:
             result = await self.execute(model, payload, stream=stream)
@@ -638,7 +647,9 @@ def _anthropic_image(block: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def anthropic_to_openai(body: dict[str, Any], cfg: Config) -> dict[str, Any]:
+def anthropic_to_openai(
+    body: dict[str, Any], cfg: Config, passthrough: bool = False,
+) -> dict[str, Any]:
     messages: list[dict[str, Any]] = []
     system = body.get("system")
     if system:
@@ -731,6 +742,8 @@ def anthropic_to_openai(body: dict[str, Any], cfg: Config) -> dict[str, Any]:
                 out_body["tool_choice"] = {"type": "function", "function": {"name": choice["name"]}}
             elif kind == "none":
                 out_body["tool_choice"] = "none"
+    if passthrough:
+        return build_payload(out_body)
     return build_payload(out_body, caveman=cfg.caveman, rtk=cfg.rtk, ponytail=cfg.ponytail)
 
 

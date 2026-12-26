@@ -1931,12 +1931,20 @@ def curl_impersonate_path(cfg: IiiConfig) -> Path | None:
             if found:
                 candidates.append(Path(found))
         if sys.platform.startswith("win"):
+            # ``auto`` must also work from services (e.g. LocalSystem NSSM)
+            # whose LOCALAPPDATA is not the desktop user that installed the
+            # bundled opencode deps.  Check both the current env and the
+            # desktop profile owning GRETONG_HOME.
+            local_bases: list[Path] = []
             local = os.environ.get("LOCALAPPDATA", "").strip()
             if local:
-                deps = Path(local) / "Programs" / "ai.opencode.desktop" / "deps" / "impersonate"
-                candidates.extend([
-                    deps / "curl-impersonate.exe",
-                ])
+                local_bases.append(Path(local))
+            owner_local = home_dir().parent / "AppData" / "Local"
+            if owner_local not in local_bases:
+                local_bases.append(owner_local)
+            for base in local_bases:
+                deps = base / "Programs" / "ai.opencode.desktop" / "deps" / "impersonate"
+                candidates.append(deps / "curl-impersonate.exe")
             candidates.extend([
                 Path(r"C:\opencode\curl-impersonate.exe"),
                 home_dir() / "curl-impersonate.exe",

@@ -2374,6 +2374,37 @@ class EgressPoolUpgradeTests(ReliabilityBase, unittest.IsolatedAsyncioTestCase):
         health = await engine.health()
         self.assertEqual(health["double_layer_script"], str(script))
 
+    def test_curl_impersonate_auto_finds_bundled_binary_for_service_home(self) -> None:
+        import sys
+        from unittest import mock
+
+        if not sys.platform.startswith("win"):
+            self.skipTest("Windows bundled path layout")
+        owner = self.home / "owner"
+        service_home = owner / ".gretong"
+        deps = owner / "AppData" / "Local" / "Programs" / "ai.opencode.desktop" / "deps" / "impersonate"
+        deps.mkdir(parents=True)
+        fake = deps / "curl-impersonate.exe"
+        fake.write_bytes(b"")
+        saved_home = os.environ.get("GRETONG_HOME")
+        saved_local = os.environ.get("LOCALAPPDATA")
+        try:
+            os.environ["GRETONG_HOME"] = str(service_home)
+            os.environ["LOCALAPPDATA"] = str(self.home / "no-local-app-data")
+            with mock.patch("gretong.iii.shutil.which", return_value=None), \
+                    mock.patch("gretong.iii.home_dir", return_value=service_home):
+                cfg = IiiConfig(enabled=True, curl_impersonate="auto")
+                self.assertEqual(curl_impersonate_path(cfg), fake)
+        finally:
+            if saved_home is None:
+                os.environ.pop("GRETONG_HOME", None)
+            else:
+                os.environ["GRETONG_HOME"] = saved_home
+            if saved_local is None:
+                os.environ.pop("LOCALAPPDATA", None)
+            else:
+                os.environ["LOCALAPPDATA"] = saved_local
+
     def test_new_pool_config_roundtrip_and_env_overrides(self) -> None:
         cfg = IiiConfig(
             exit_policy="random",

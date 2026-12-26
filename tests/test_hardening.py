@@ -1163,3 +1163,240 @@ class RelayStreamErrorHardeningTests(HardeningBase, unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(produced["n"], total)
         self.assertEqual(wfile.calls, total)
+
+
+class _TorControlStub:
+    """Minimal Tor control-port server for rotation tests."""
+
+    def __init__(self, auth_reply: bytes = b"250 OK\r\n") -> None:
+        self.auth_reply = auth_reply
+        self.commands: list[str] = []
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(5)
+        self.port = int(self.sock.getsockname()[1])
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(2.0)
+                fh = conn.makefile("rwb")
+                try:
+                    while True:
+                        raw = fh.readline(4096)
+                        if not raw:
+                            break
+                        command = raw.decode("utf-8", "replace").strip()
+                        self.commands.append(command)
+                        if command == "AUTHENTICATE":
+                            fh.write(self.auth_reply)
+                        elif command == "SIGNAL NEWNYM":
+                            fh.write(b"250 OK\r\n")
+                        else:
+                            fh.write(b"510 Unrecognized command\r\n")
+                        fh.flush()
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        fh.close()
+                    except OSError:
+                        pass
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class _LocalProxyStub:
+    """Tiny local SOCKS5/HTTP proxy responder for discovery tests."""
+
+    def __init__(self, handler) -> None:  # noqa: ANN001
+        self.handler = handler
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(5)
+        self.sock.settimeout(0.5)
+        self.port = int(self.sock.getsockname()[1])
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(1.5)
+                try:
+                    self.handler(conn)
+                except OSError:
+                    pass
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=1.5)
+
+
+class LocalExitHardeningTests(HardeningBase, unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        iii_module._LOCAL_EXIT_CACHE.clear()
+        iii_module._LOCAL_PORT_CACHE.clear()
+        self.addCleanup(iii_module._LOCAL_EXIT_CACHE.clear)
+        self.addCleanup(iii_module._LOCAL_PORT_CACHE.clear)
+
+    @staticmethod
+    def _socks_stub() -> _LocalProxyStub:
+        def handler(conn: socket.socket) -> None:
+            if conn.recv(16) == b"\x05\x01\x00":
+                conn.sendall(b"\x05\x00")
+        return _LocalProxyStub(handler)
+
+    @staticmethod
+    def _http_stub(status: bytes = b"200 Connection established") -> _LocalProxyStub:
+        def handler(conn: socket.socket) -> None:
+            if conn.recv(4096).startswith(b"CONNECT "):
+                conn.sendall(b"HTTP/1.1 " + status + b"\r\nContent-Length: 0\r\n\r\n")
+        return _LocalProxyStub(handler)
+
+    @staticmethod
+    def _closed_port() -> int:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        port = int(sock.getsockname()[1])
+        sock.close()
+        return port
+
+    def test_config_and_env_for_local_methods(self) -> None:
+        path = IiiConfig.path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "include_tor": True,
+            "include_usque": True,
+            "tor_socks_url": "socks5h://127.0.0.1:19050/",
+            "tor_control_url": "127.0.0.1:19051",
+            "usque_exits": ["127.0.0.1:55102", "http://127.0.0.1:55102/"],
+        }), encoding="utf-8")
+        cfg = IiiConfig.load()
+        self.assertTrue(cfg.include_tor)
+        self.assertTrue(cfg.include_usque)
+        self.assertEqual(cfg.tor_socks_url, "socks5h://127.0.0.1:19050")
+        self.assertEqual(cfg.tor_control_url, "127.0.0.1:19051")
+        self.assertEqual(cfg.usque_exits, ["http://127.0.0.1:55102"])
+        data = cfg.to_dict()
+        self.assertTrue(data["include_tor"])
+        self.assertTrue(data["include_usque"])
+        self.assertEqual(data["usque_exits"], ["http://127.0.0.1:55102"])
+
+        env = {
+            "III_INCLUDE_TOR": "0",
+            "III_INCLUDE_USQUE": "1",
+            "III_TOR_SOCKS": "socks5://127.0.0.1:19150",
+            "III_TOR_CONTROL": "127.0.0.1:19151",
+            "III_USQUE_EXITS": "http://127.0.0.1:6001, http://127.0.0.1:6001",
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            loaded = IiiConfig.load()
+        self.assertFalse(loaded.include_tor)
+        self.assertTrue(loaded.include_usque)
+        self.assertEqual(loaded.tor_socks_url, "socks5://127.0.0.1:19150")
+        self.assertEqual(loaded.tor_control_url, "127.0.0.1:19151")
+        self.assertEqual(loaded.usque_exits, ["http://127.0.0.1:6001"])
+
+    async def test_effective_exits_discovers_working_tor_and_usque_only_when_enabled(self) -> None:
+        tor = self._socks_stub()
+        usque = self._http_stub()
+        dead_tunnel = self._http_stub(b"503 Service Unavailable")
+        self.addCleanup(tor.close)
+        self.addCleanup(usque.close)
+        self.addCleanup(dead_tunnel.close)
+        tor_url = f"socks5h://127.0.0.1:{tor.port}"
+        usque_url = f"http://127.0.0.1:{usque.port}"
+        dead_url = f"http://127.0.0.1:{self._closed_port()}"
+        tunnel_down_url = f"http://127.0.0.1:{dead_tunnel.port}"
+        cfg = IiiConfig(
+            enabled=True, transport="direct", exits=[], include_warp=False,
+            include_tor=True, tor_socks_url=tor_url,
+            include_usque=True, usque_exits=[usque_url, dead_url, tunnel_down_url, usque_url],
+        )
+        # Discovery is a fast TCP check: a listening local port is listed,
+        # even if its tunnel is unhealthy; the async route probe below is
+        # what rejects CONNECT 503 / stalled tunnels before an attempt.
+        self.assertEqual(iii_module.effective_exits(cfg), [tor_url, usque_url, tunnel_down_url])
+        engine = IiiEngine(config_loader=lambda: cfg)
+        self.assertTrue(await engine._probe_route(cfg, tor_url))
+        self.assertTrue(await engine._probe_route(cfg, usque_url))
+        self.assertFalse(await engine._probe_route(cfg, tunnel_down_url))
+        self.assertFalse(await engine._probe_route(cfg, dead_url))
+        # Explicit exits are kept first and deduplicated against auto-discovery.
+        cfg.exits = [usque_url]
+        self.assertEqual(
+            iii_module.effective_exits(cfg), [usque_url, tor_url, tunnel_down_url],
+        )
+        cfg.include_tor = False
+        cfg.include_usque = False
+        self.assertEqual(iii_module.effective_exits(cfg), [usque_url])
+        # The legacy CLI lane never auto-adds SOCKS/HTTP local proxies.
+        cfg_cli = IiiConfig(
+            enabled=True, transport="cli", exits=[], include_warp=True,
+            include_tor=True, tor_socks_url=tor_url,
+            include_usque=True, usque_exits=[usque_url],
+        )
+        self.assertEqual(iii_module.effective_exits(cfg_cli), [])
+        # Defaults stay off for determinism/privacy on machines without opt-in.
+        self.assertFalse(IiiConfig().include_tor)
+        self.assertFalse(IiiConfig().include_usque)
+
+    async def test_tor_control_rotation_and_failure_are_reported(self) -> None:
+        stub = _TorControlStub()
+        self.addCleanup(stub.close)
+        route = "socks5h://127.0.0.1:19050"
+        cfg = IiiConfig(
+            enabled=True, transport="direct", exits=[route], include_warp=False,
+            tor_socks_url=route, tor_control_url=f"127.0.0.1:{stub.port}",
+            rotate_on_limit=True, rotate_min_interval_s=0.0, persist_state=False,
+        )
+        engine = IiiEngine(config_loader=lambda: cfg)
+        self.assertTrue(engine._rotation_possible(cfg, route))
+        engine._cooldowns[route] = time.time() + 60.0
+        rotated = await engine._maybe_rotate(cfg, route)
+        self.assertEqual(rotated, route)
+        self.assertEqual(stub.commands, ["AUTHENTICATE", "SIGNAL NEWNYM"])
+        self.assertEqual(engine.stats["rotations"], 1)
+        self.assertEqual(engine.stats["rotation_failures"], 0)
+        self.assertNotIn(route, engine._cooldowns)
+
+        bad = _TorControlStub(auth_reply=b"515 Authentication required.\r\n")
+        self.addCleanup(bad.close)
+        cfg.tor_control_url = f"127.0.0.1:{bad.port}"
+        engine._cooldowns[route] = time.time() + 60.0
+        engine._last_rotate_at = 0.0
+        engine._route_rotated_at.clear()
+        self.assertIsNone(await engine._maybe_rotate(cfg, route))
+        self.assertEqual(bad.commands, ["AUTHENTICATE"])
+        self.assertEqual(engine.stats["rotation_failures"], 1)
+        self.assertIn(route, engine._cooldowns)
+
+        # Rotation is never offered for disabled rotation or the legacy CLI.
+        cfg.rotate_on_limit = False
+        self.assertFalse(engine._rotation_possible(cfg, route))
+        cfg.rotate_on_limit = True
+        cfg.transport = "cli"
+        self.assertFalse(engine._rotation_possible(cfg, route))

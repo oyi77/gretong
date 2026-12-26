@@ -67,6 +67,17 @@ III_ROOT = "@grt/iii"
 DEFAULT_MODELS_URL = "https://opencode.ai/inference/openai/v1/models"
 DEFAULT_CHAT_URL = "https://opencode.ai/inference/openai/v1/chat/completions"
 DEFAULT_EXITS = ["http://127.0.0.1:8123", "http://127.0.0.1:8125"]
+# Optional local egress methods auto-discovered only when enabled in config
+# and actually listening: Tor's SOCKS5 port (with its control port for
+# NEWNYM circuit rotation) and local usque/WARP MASQUE HTTP proxies.  The
+# usque default is the HTTP/2 pre-chained listener (Vision's double-layer
+# style chain); add ``http://127.0.0.1:41000`` to ``usque_exits`` if the
+# direct QUIC listener is usable on that host.
+DEFAULT_TOR_SOCKS = "socks5h://127.0.0.1:9150"
+DEFAULT_TOR_CONTROL = "127.0.0.1:9151"
+DEFAULT_USQUE_EXITS = ["http://127.0.0.1:55102"]
+LOCAL_PORT_PROBE_TTL_S = 2.0
+LOCAL_EXIT_PROBE_TTL_S = 5.0
 # The opencode.ai inference gateway rejects generic clients at the edge; this
 # is the User-Agent the official opencode CLI sends.  It is a plain HTTP
 # header (no account, token or local state is involved).
@@ -302,8 +313,123 @@ def warp_exit_urls() -> list[str]:
     return out
 
 
+_LOCAL_EXIT_CACHE: dict[str, tuple[float, bool]] = {}
+_LOCAL_PORT_CACHE: dict[str, tuple[float, bool]] = {}
+_LOCAL_EXIT_CACHE_LOCK = threading.Lock()
+
+
+def _local_port_open(url: str, timeout: float = 0.2) -> bool:
+    """Fast cached TCP check so discovery never blocks on dead local ports."""
+    key = normalize_exit(url)
+    if not key:
+        return False
+    now = time.monotonic()
+    with _LOCAL_EXIT_CACHE_LOCK:
+        cached = _LOCAL_PORT_CACHE.get(key)
+        if cached is not None and cached[0] > now:
+            return cached[1]
+    host, port = _host_port(key)
+    ok = False
+    if host and port > 0:
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                ok = True
+        except OSError:
+            ok = False
+    with _LOCAL_EXIT_CACHE_LOCK:
+        _LOCAL_PORT_CACHE[key] = (time.monotonic() + LOCAL_PORT_PROBE_TTL_S, ok)
+    return ok
+
+
+def _local_exit_ready(url: str, timeout: float = 1.0) -> bool:
+    """Cached protocol check for auto-discovered local exits.
+
+    A listening port is not enough: a dead usque tunnel still accepts TCP
+    before failing or stalling on CONNECT, and Tor can be listening before a
+    usable SOCKS session exists.  SOCKS candidates get a greeting; HTTP
+    proxies must complete a CONNECT status line to the inference edge.
+    """
+    key = normalize_exit(url)
+    if not key:
+        return False
+    now = time.monotonic()
+    with _LOCAL_EXIT_CACHE_LOCK:
+        cached = _LOCAL_EXIT_CACHE.get(key)
+        if cached is not None and cached[0] > now:
+            return cached[1]
+    host, port = _host_port(key)
+    ok = False
+    if host and port > 0:
+        try:
+            with socket.create_connection((host, port), timeout=min(timeout, 0.5)) as sock:
+                sock.settimeout(timeout)
+                scheme = key.lower().split("://", 1)[0]
+                if scheme.startswith("socks"):
+                    sock.sendall(b"\x05\x01\x00")
+                    reply = sock.recv(2)
+                    ok = len(reply) == 2 and reply[0] == 5 and reply[1] == 0
+                else:
+                    request = (
+                        "CONNECT opencode.ai:443 HTTP/1.1\r\n"
+                        "Host: opencode.ai:443\r\n"
+                        "Proxy-Connection: keep-alive\r\n\r\n"
+                    ).encode("ascii")
+                    sock.sendall(request)
+                    line = b""
+                    while b"\n" not in line and len(line) < 256:
+                        chunk = sock.recv(256 - len(line))
+                        if not chunk:
+                            break
+                        line += chunk
+                    ok = bool(re.match(rb"HTTP/\d(?:\.\d)?\s+200\b", line))
+        except OSError:
+            ok = False
+    with _LOCAL_EXIT_CACHE_LOCK:
+        _LOCAL_EXIT_CACHE[key] = (time.monotonic() + LOCAL_EXIT_PROBE_TTL_S, ok)
+    return ok
+
+
+def local_auto_exits(cfg: "IiiConfig") -> list[str]:
+    """Local Tor/usque exits that are enabled and currently usable.
+
+    Only the direct transport uses these; opt in with ``include_tor`` /
+    ``include_usque``.  Unusable candidates are skipped instead of being
+    probed on every request, and recovered listeners are picked up within
+    ``LOCAL_EXIT_PROBE_TTL_S``.
+    """
+    if getattr(cfg, "transport", "direct") == "cli":
+        return []
+    out: list[str] = []
+    if getattr(cfg, "include_tor", False):
+        url = normalize_exit(getattr(cfg, "tor_socks_url", "") or "")
+        if url and _local_port_open(url):
+            out.append(url)
+    if getattr(cfg, "include_usque", False):
+        for item in getattr(cfg, "usque_exits", None) or []:
+            url = normalize_exit(item)
+            if url and url not in out and _local_port_open(url):
+                out.append(url)
+    return out
+
+
+def _is_local_auto_proxy(cfg: "IiiConfig", proxy: str | None) -> bool:
+    """True for configured Tor/usque local candidates (protocol-probed later)."""
+    if not proxy or getattr(cfg, "transport", "direct") == "cli":
+        return False
+    route = normalize_exit(proxy)
+    if not route:
+        return False
+    tor = normalize_exit(getattr(cfg, "tor_socks_url", "") or "")
+    if tor and route == tor:
+        return True
+    for item in getattr(cfg, "usque_exits", None) or []:
+        if normalize_exit(item) == route:
+            return True
+    return False
+
+
 def effective_exits(cfg: "IiiConfig") -> list[str]:
-    """Configured exits merged with ``exit_file`` and auto-discovered WARP."""
+    """Configured exits merged with ``exit_file`` and auto-discovered local routes."""
     out: list[str] = []
     for item in cfg.exits:
         normalized = normalize_exit(item)
@@ -323,9 +449,14 @@ def effective_exits(cfg: "IiiConfig") -> list[str]:
                 normalized = normalize_exit(part)
                 if normalized and normalized not in out:
                     out.append(normalized)
-    # WARP SOCKS5 slots are direct-transport-only (the CLI rejects SOCKS).
+    # WARP SOCKS5 slots and Tor/usque proxies are direct-transport-only (the
+    # legacy CLI rejects SOCKS and keeps its original explicit exit list).
     if getattr(cfg, "include_warp", True) and getattr(cfg, "transport", "direct") != "cli":
         for url in warp_exit_urls():
+            if url not in out:
+                out.append(url)
+    if getattr(cfg, "transport", "direct") != "cli":
+        for url in local_auto_exits(cfg):
             if url not in out:
                 out.append(url)
     return out
@@ -360,6 +491,15 @@ class IiiConfig:
     # Auto-discover local WARP wireproxy SOCKS5 slots (warp/*.conf) for the
     # direct transport; they are appended to ``exits`` and rotated on 429.
     include_warp: bool = True
+    # Optional local egress methods (direct transport only): Tor SOCKS5 with
+    # control-port NEWNYM rotation, and usque/WARP MASQUE HTTP proxies.
+    # Both default off because they depend on external local services; they
+    # are added to the exit pool only while they are actually listening.
+    include_tor: bool = False
+    tor_socks_url: str = DEFAULT_TOR_SOCKS
+    tor_control_url: str = DEFAULT_TOR_CONTROL
+    include_usque: bool = False
+    usque_exits: list[str] = field(default_factory=lambda: list(DEFAULT_USQUE_EXITS))
     rotate_on_limit: bool = True
     rotate_script: str = ""
     rotate_timeout_s: float = 90.0
@@ -468,8 +608,8 @@ class IiiConfig:
                     pass
         for key in (
             "direct_first", "verify_cli_models", "strict_models", "sync_nine_router",
-            "persist_state", "fallback_first", "include_warp", "rotate_on_limit",
-            "rotate_headers",
+            "persist_state", "fallback_first", "include_warp", "include_tor",
+            "include_usque", "rotate_on_limit", "rotate_headers",
         ):
             if key in raw:
                 setattr(cfg, key, bool(raw[key]))
@@ -478,13 +618,17 @@ class IiiConfig:
             "exit_file", "fallback_base_url", "fallback_model", "fallback_token",
             "rotate_script", "exit_policy", "curl_impersonate",
             "curl_impersonate_target", "double_layer_script",
+            "tor_socks_url", "tor_control_url",
         ):
             if key in raw and raw.get(key) is not None:
                 setattr(cfg, key, str(raw[key]))
         for key in ("nine_router_combo", "nine_router_prefix"):
             if raw.get(key):
                 setattr(cfg, key, str(raw[key]))
-        for key in ("pinned_models", "exclude_models", "fallback_models", "curl_impersonate_targets"):
+        for key in (
+            "pinned_models", "exclude_models", "fallback_models",
+            "curl_impersonate_targets", "usque_exits",
+        ):
             if isinstance(raw.get(key), list):
                 setattr(cfg, key, [str(x).strip() for x in raw[key] if str(x).strip()])
         if isinstance(raw.get("exit_weights"), dict):
@@ -547,9 +691,15 @@ class IiiConfig:
             ("III_CURL_IMPERSONATE", "curl_impersonate"),
             ("III_CURL_IMPERSONATE_TARGET", "curl_impersonate_target"),
             ("III_DOUBLE_LAYER_SCRIPT", "double_layer_script"),
+            ("III_TOR_SOCKS", "tor_socks_url"),
+            ("III_TOR_CONTROL", "tor_control_url"),
         ):
             if os.environ.get(env_name):
                 setattr(cfg, key, os.environ[env_name])
+        if os.environ.get("III_USQUE_EXITS") is not None:
+            cfg.usque_exits = [
+                part.strip() for part in os.environ["III_USQUE_EXITS"].split(",") if part.strip()
+            ]
         if os.environ.get("III_FALLBACK_MODELS"):
             cfg.fallback_models = [
                 part.strip() for part in os.environ["III_FALLBACK_MODELS"].split(",") if part.strip()
@@ -570,6 +720,8 @@ class IiiConfig:
             ("sync_nine_router", "III_SYNC_NINE_ROUTER"),
             ("fallback_first", "III_FALLBACK_FIRST"),
             ("include_warp", "III_INCLUDE_WARP"),
+            ("include_tor", "III_INCLUDE_TOR"),
+            ("include_usque", "III_INCLUDE_USQUE"),
             ("rotate_on_limit", "III_ROTATE_ON_LIMIT"),
             ("rotate_headers", "III_ROTATE_HEADERS"),
         ):
@@ -603,6 +755,14 @@ class IiiConfig:
             sibling = cli_dir / "work" if cli_dir else None
             cfg.work = str(sibling) if sibling and sibling.exists() else str(home_dir() / "iii-work")
         cfg.exits = _split_exits(cfg.exits) if cfg.exits else []
+        cfg.tor_socks_url = normalize_exit(cfg.tor_socks_url) if str(cfg.tor_socks_url or "").strip() else ""
+        cfg.tor_control_url = str(cfg.tor_control_url or "").strip()
+        usque: list[str] = []
+        for item in cfg.usque_exits or []:
+            normalized = normalize_exit(item)
+            if normalized and normalized not in usque:
+                usque.append(normalized)
+        cfg.usque_exits = usque
         cfg.max_parallel = max(1, int(cfg.max_parallel or 1))
         cfg.timeout_s = max(5, int(cfg.timeout_s or 300))
         cfg.max_queue = max(0, int(cfg.max_queue if cfg.max_queue is not None else 64))
@@ -660,6 +820,11 @@ class IiiConfig:
             "exit_policy": self.exit_policy,
             "exit_weights": dict(self.exit_weights),
             "include_warp": self.include_warp,
+            "include_tor": self.include_tor,
+            "tor_socks_url": self.tor_socks_url,
+            "tor_control_url": self.tor_control_url,
+            "include_usque": self.include_usque,
+            "usque_exits": list(self.usque_exits),
             "rotate_on_limit": self.rotate_on_limit,
             "rotate_script": self.rotate_script,
             "rotate_timeout_s": self.rotate_timeout_s,
@@ -2383,7 +2548,72 @@ def _is_rotation_transport_error(error: str) -> bool:
     return any(token in low for token in _ROTATE_TRANSPORT_ERRORS) or bool(_CURL_TRANSPORT_RE.search(low))
 
 
-# ------------------------------------------------------ WARP route rotation
+# ------------------------------------------------------ route rotation
+def _is_tor_exit(cfg: IiiConfig, proxy: str | None) -> bool:
+    """True when ``proxy`` is the configured local Tor SOCKS5 endpoint."""
+    if not proxy:
+        return False
+    tor = normalize_exit(getattr(cfg, "tor_socks_url", "") or "")
+    if not tor:
+        return False
+    route = normalize_exit(proxy)
+    if route == tor:
+        return True
+    route_parts = _host_port(route)
+    tor_parts = _host_port(tor)
+    return (
+        route_parts[1] > 0
+        and route_parts == tor_parts
+        and route.lower().startswith(("socks5://", "socks5h://", "socks://"))
+    )
+
+
+def _tor_control_endpoint(cfg: IiiConfig, proxy: str | None) -> str:
+    """Tor control endpoint usable for SIGNAL NEWNYM, or ``""``."""
+    if not bool(getattr(cfg, "rotate_on_limit", True)):
+        return ""
+    if getattr(cfg, "transport", "direct") == "cli":
+        return ""
+    if not _is_tor_exit(cfg, proxy):
+        return ""
+    return str(getattr(cfg, "tor_control_url", "") or "").strip()
+
+
+def _tor_newnym(control: str, timeout: float = 3.0) -> bool:
+    """Ask Tor for fresh circuits via its control port (empty-auth only).
+
+    Returns False on any error or if the control port requires a password or
+    cookie; Tor rotation is best-effort and never blocks the caller.
+    """
+    host, port = _host_port(control)
+    if not host or port <= 0:
+        return False
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            with sock.makefile("rwb") as fh:
+                def command(line: bytes) -> int:
+                    fh.write(line + b"\r\n")
+                    fh.flush()
+                    code = 0
+                    for _ in range(64):
+                        raw = fh.readline(4096)
+                        if not raw:
+                            break
+                        text = raw.decode("utf-8", "replace").strip()
+                        if len(text) >= 3 and text[:3].isdigit():
+                            code = int(text[:3])
+                        if len(text) < 4 or text[3] == " ":
+                            break
+                    return code
+
+                if command(b"AUTHENTICATE") != 250:
+                    return False
+                return command(b"SIGNAL NEWNYM") == 250
+    except OSError:
+        return False
+
+
 def direct_rotate_script(cfg: IiiConfig) -> Path | None:
     """Resolve the route rotation script for the direct transport."""
     raw = (cfg.rotate_script or "").strip() or os.environ.get("GRETONG_ROTATE_SCRIPT", "").strip()
@@ -3090,8 +3320,14 @@ class IiiEngine:
         except Exception:
             return False
 
+    async def _probe_route(self, cfg: IiiConfig, proxy: str) -> bool:
+        """Liveness probe for one exit, with protocol checks for local Tor/usque."""
+        if _is_local_auto_proxy(cfg, proxy):
+            return await asyncio.to_thread(_local_exit_ready, proxy)
+        return await self._tcp_alive(proxy)
+
     async def _usable_plan(self, cfg: IiiConfig) -> list[str | None]:
-        """Route plan with a quick TCP liveness check on proxy exits."""
+        """Route plan with a quick liveness check on proxy exits."""
         plan = self.route_plan(cfg)
         alive: list[str | None] = []
         now = time.time()
@@ -3104,7 +3340,7 @@ class IiiEngine:
             if cached and cached[0] > now:
                 ok = cached[1]
             else:
-                ok = await self._tcp_alive(proxy)
+                ok = await self._probe_route(cfg, proxy)
                 self._probe_cache[key] = (now + 10.0, ok)
             if ok:
                 alive.append(proxy)
@@ -3153,17 +3389,27 @@ class IiiEngine:
                 return None
         return script, port
 
-    async def _maybe_rotate(self, cfg: IiiConfig, proxy: str | None) -> str | None:
-        """Run the rotation script once for a rate-limited or dead route.
+    def _rotation_possible(self, cfg: IiiConfig, proxy: str | None) -> bool:
+        """True if a limit/dead-route rotation is configured for ``proxy``."""
+        if not cfg.rotate_on_limit or not proxy:
+            return False
+        if self._rotation_target(cfg, proxy) is not None:
+            return True
+        return bool(_tor_control_endpoint(cfg, proxy))
 
-        Returns the route to retry: normally ``proxy`` itself, or the new local
-        SOCKS5 route when a WARP slot had to move to another port because its
-        old listener could not be stopped.  ``None`` means rotation failed.
+    async def _maybe_rotate(self, cfg: IiiConfig, proxy: str | None) -> str | None:
+        """Rotate a rate-limited or dead route, returning the route to retry.
+
+        For a WARP route this runs the rotation script and follows a moved
+        SOCKS5 listener; for Tor it sends SIGNAL NEWNYM over the control port.
+        ``None`` means rotation failed or was throttled.
         """
-        target = self._rotation_target(cfg, proxy)
-        if target is None or proxy is None:
+        if proxy is None or not cfg.rotate_on_limit:
             return None
-        script, port = target
+        tor_control = _tor_control_endpoint(cfg, proxy)
+        target = None if tor_control else self._rotation_target(cfg, proxy)
+        if not tor_control and target is None:
+            return None
         if self._rotate_lock is None:
             self._rotate_lock = asyncio.Lock()
         async with self._rotate_lock:
@@ -3176,6 +3422,17 @@ class IiiEngine:
                 return None
             self._last_rotate_at = now
             self._route_rotated_at[key] = now
+            if tor_control:
+                ok = await asyncio.to_thread(_tor_newnym, tor_control)
+                if not ok:
+                    self.stats["rotation_failures"] += 1
+                    return None
+                self.stats["rotations"] += 1
+                self._mark_success(proxy, cfg)
+                self._probe_cache[key] = (time.time() + 10.0, True)
+                return proxy
+            assert target is not None
+            script, port = target
             timeout = max(5.0, float(cfg.rotate_timeout_s or 90.0))
             warp_script = _is_warp_rotate_script(script)
             warp_before = set(warp_exit_urls()) if warp_script else set()
@@ -3289,7 +3546,7 @@ class IiiEngine:
         if cfg.rotate_on_limit and not plan:
             candidates: list[tuple[int, float, str]] = []
             for proxy in effective_exits(cfg):
-                if proxy is None or self._rotation_target(cfg, proxy) is None:
+                if proxy is None or not self._rotation_possible(cfg, proxy):
                     continue
                 key = _route_key(proxy)
                 cooling = self._cooldowns.get(key, 0.0) > now
@@ -3338,7 +3595,7 @@ class IiiEngine:
             min_interval = max(0.0, float(cfg.rotate_min_interval_s or 0.0))
             global_ready = self._last_rotate_at + min_interval if min_interval > 0 else 0.0
             for proxy in effective_exits(cfg):
-                if proxy is None or self._rotation_target(cfg, proxy) is None:
+                if proxy is None or not self._rotation_possible(cfg, proxy):
                     continue
                 key = _route_key(proxy)
                 ready = max(global_ready, self._route_rotated_at.get(key, 0.0) + min_interval)
@@ -3545,7 +3802,7 @@ class IiiEngine:
                 if (
                     proxy is not None and rotations_left > 0
                     and (retry_after is not None or _is_rotation_transport_error(error))
-                    and self._rotation_target(cfg, proxy) is not None
+                    and self._rotation_possible(cfg, proxy)
                 ):
                     rotations_left -= 1
                     rotated = await self._maybe_rotate(cfg, proxy)
@@ -3712,7 +3969,7 @@ class IiiEngine:
                     if (
                         proxy is not None and rotations_left > 0
                         and (retry_after is not None or _is_rotation_transport_error(error))
-                        and self._rotation_target(cfg, proxy) is not None
+                        and self._rotation_possible(cfg, proxy)
                     ):
                         rotations_left -= 1
                         rotated = await self._maybe_rotate(cfg, proxy)
@@ -3959,10 +4216,10 @@ class IiiEngine:
         exits: list[dict[str, Any]] = []
         now = time.time()
         urls = effective_exits(cfg)
-        # Probe all exits concurrently: serial 2s probes would exceed the
+        # Probe all exits concurrently: serial probes would exceed the
         # relay's /health deadline once the pool has a handful of exits.
         if urls:
-            results = await asyncio.gather(*(self._tcp_alive(url) for url in urls))
+            results = await asyncio.gather(*(self._probe_route(cfg, url) for url in urls))
         else:
             results = []
         for url, up in zip(urls, results):
@@ -3998,6 +4255,11 @@ class IiiEngine:
                 "enabled": bool(cfg.rotate_on_limit),
                 "script": str(script) if script is not None else "",
                 "include_warp": bool(cfg.include_warp),
+                "include_tor": bool(cfg.include_tor),
+                "tor_socks": cfg.tor_socks_url,
+                "tor_control": cfg.tor_control_url,
+                "include_usque": bool(cfg.include_usque),
+                "usque_exits": list(cfg.usque_exits),
                 "min_interval_s": cfg.rotate_min_interval_s,
                 "max_per_request": cfg.rotate_max_per_request,
                 "timeout_s": cfg.rotate_timeout_s,
@@ -4068,7 +4330,7 @@ class IiiEngine:
                     result = IiiResult(text="", error=error or "empty answer", proxy=candidate)
                     if (
                         retry_after is not None and candidate is not None and rotations_left > 0
-                        and self._rotation_target(cfg, candidate) is not None
+                        and self._rotation_possible(cfg, candidate)
                     ):
                         rotations_left -= 1
                         if await self._maybe_rotate(cfg, candidate):

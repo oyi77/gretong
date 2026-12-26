@@ -53,8 +53,9 @@ workspace, agent prompt, session or CLI involved:
   @grt/iii/<id> ──▶ III engine (async)
                       │  dynamic catalog (store/iii-models.json)
                       │  direct first, then HTTP/SOCKS5 exits round-robin
-                      │  per-route cooldowns + TCP liveness probes
-                      │  WARP/warp/*.conf discovery + rotate-and-retry on 429
+                      │  per-route cooldowns + async liveness/protocol probes
+                      │  WARP wireproxy + optional Tor/usque exits
+                      │  rotate-and-retry on 429
                       ▼
                 POST https://opencode.ai/inference/openai/v1/chat/completions
                   Authorization: Bearer public
@@ -190,8 +191,10 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
   `Authorization: Bearer public` and the official CLI's `User-Agent` header
   (`III_DIRECT_USER_AGENT` overrides it); no account, token, workspace or CLI
   is required.  `transport: "direct"` accepts HTTP and SOCKS5/SOCKS4 exits,
-  discovers local WARP wireproxy slots (`warp/*.conf`) and rotates them on
-  upstream `429` (see *WARP route rotation on 429*).  `transport: "cli"` keeps the legacy
+  discovers local WARP wireproxy slots (`warp/*.conf`), and can also opt in to
+  local Tor SOCKS5 and usque/WARP HTTP proxies; WARP and Tor routes can be
+  rotated on upstream `429` (see *WARP route rotation on 429* and *Local egress
+  methods*).  `transport: "cli"` keeps the legacy
   `opencode-cli.exe run --standalone --format json --model opencode/<id> --auto`
   lane (agentic, rooted at `work`, soft-hint parameters and prompt-based tool
   shims) for users who explicitly want it.  The `direct` default is also what
@@ -254,9 +257,49 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
   wireproxy slots are discovered automatically from `warp/*.conf`
   (`[socks5] BindAddress = ...`, `0.0.0.0` mapped to `127.0.0.1`) and appended
   to the exit list; disable with `include_warp: false` (`III_INCLUDE_WARP=0`).
+  Optional local Tor and usque exits are covered in *Local egress methods*.
   `transport: "cli"` still excludes SOCKS/WARP exits because the legacy
   `opencode-cli.exe` lane rejects SOCKS (`UnsupportedProxyProtocol`) and needs
   HTTP proxies.
+* **Local egress methods.** Besides Psiphon/HTTP proxies in `exits`, the
+  `direct` transport can use several locally running egress methods.  They are
+  all pooled per request, get their own cooldowns/failover, and remain
+  best-effort (a shared IP can still be rate-limited by upstream):
+  * **WARP WireGuard (`warp/*.conf`).** Local `wireproxy` SOCKS5 slots are
+    discovered automatically (`include_warp`, default on) and rotated through
+    `warp/rotate.ps1` on limit/dead-tunnel errors as described above.
+  * **Tor.** `gretong iii set include_tor true` (`III_INCLUDE_TOR=1`)
+    auto-detects `tor_socks_url` (default `socks5h://127.0.0.1:9150`) only
+    while its SOCKS port is listening and answers the SOCKS5 greeting.
+    `tor_control_url` (default `127.0.0.1:9151`) is used to send
+    `SIGNAL NEWNYM` when the Tor route hits a limit or transport error, so the
+    next attempt gets a fresh Tor circuit; this requires Tor's control port to
+    accept empty authentication (if it needs a password/cookie, rotation
+    simply fails and the normal cooldown/failover applies).  NEWNYM is
+    throttled by `rotate_min_interval_s` and does not change the upstream
+    free-quota reset time.
+  * **Cloudflare WARP via usque (MASQUE).** `gretong iii set include_usque
+    true` (`III_INCLUDE_USQUE=1`) auto-detects HTTP proxy listeners listed in
+    `usque_exits` (`III_USQUE_EXITS`).  The default is the HTTP/2 pre-chained
+    listener `http://127.0.0.1:55102`; add `http://127.0.0.1:41000` if your
+    direct usque QUIC proxy works on that host.  Before a local Tor/usque route
+    is used, an async protocol probe runs (SOCKS greeting or an HTTP `CONNECT`
+    to the inference edge), so a listener whose tunnel is down (for example
+    `CONNECT` returns `503` or stalls) is skipped instead of causing a long
+    request hang; discovery itself only does a fast cached TCP check.  Usque
+    has no built-in rotation hook here.
+  * **Double layer.** A pre-chained local HTTP proxy that is already listening
+    (such as the usque HTTP/2 chain above, or another helper that chains two
+    hops) can be put in `usque_exits`/`exits` and is used like any other
+    exit; gretong does not itself build a WARP-over-Psiphon chain because
+    bundled `wireproxy`/`usque` cannot dial through an upstream proxy.  For
+    your own chained helper use `double_layer_script` as described below.
+  * **Cloudflare Worker / cloudflared.** A Cloudflare Worker or SSH tunnel
+    that exposes an HTTP `CONNECT` proxy can be listed manually in `exits` or
+    `exit_file`; `cloudflared`'s local port is a tunnel/metrics endpoint, not
+    a forward proxy, so it is not auto-discovered.  `include_tor` and
+    `include_usque` default to off; enable them explicitly so a machine that
+    merely has Tor/Vision running never gets unexpected routing.
 * **WARP route rotation on 429.** On quota/limit failures or tunnel/connect
   failures for a rotatable route, the `direct` transport runs the rotation
   script for that route's port (`rotate_on_limit`, default on;
@@ -599,9 +642,10 @@ route.  When every route is cooling, requests fail fast with `429` +
 retrying exhausted routes.
 
 Real capacity for high traffic requires either many distinct egress IPs (HTTP
-proxies and/or WARP SOCKS5 slots in `exits` / `exit_file` / `warp/*.conf`) or a
-fallback lane outside the III per-IP quota (Workers AI via
-`iii_fallback_models`, or the relay's `fallback_base_url`).  A single exhausted
+proxies, Tor/usque listeners, and/or WARP SOCKS5 slots in `exits` / `exit_file`
+/ `warp/*.conf`, with Tor/usque enabled) or a fallback lane outside the III
+per-IP quota (Workers AI via `iii_fallback_models`, or the relay's
+`fallback_base_url`).  A single exhausted
 egress IP cannot be fixed by raising `max_parallel` or timeouts.  The `direct`
 transport can use SOCKS5 WARP slots and rotate them on `429` as described
 above, but rotation is best-effort: shared WARP IPs may already be exhausted,
@@ -737,6 +781,14 @@ outside the gretong home; `sync-nine-router` writes timestamped
 | `III_EXITS` | comma-separated exit proxy URLs (default `http://127.0.0.1:8123,http://127.0.0.1:8125`) |
 | `III_EXIT_POLICY` | exit pool policy: `rotate` (default), `sticky` or `random` |
 | `III_EXIT_WEIGHTS` | weights for `random` policy: JSON object or `url=weight;url=weight` |
+| `III_INCLUDE_WARP` | set `1` (default) to auto-discover `warp/*.conf` wireproxy SOCKS5 slots in `direct` mode |
+| `III_INCLUDE_TOR` | set `1` to auto-use the local Tor SOCKS5 exit (default off) |
+| `III_TOR_SOCKS`, `III_TOR_CONTROL` | Tor SOCKS5 URL (default `socks5h://127.0.0.1:9150`) and control address (default `127.0.0.1:9151`) for NEWNYM rotation |
+| `III_INCLUDE_USQUE` | set `1` to auto-use local usque/WARP HTTP proxy listeners (default off) |
+| `III_USQUE_EXITS` | comma-separated usque HTTP proxy URLs (default `http://127.0.0.1:55102`) |
+| `III_ROTATE_ON_LIMIT` | set `0` to disable rotation of cooling routes |
+| `III_ROTATE_SCRIPT`, `GRETONG_ROTATE_SCRIPT` | custom exit rotation helper (default `warp/rotate.ps1` when present) |
+| `III_ROTATE_TIMEOUT`, `III_ROTATE_MIN_INTERVAL`, `III_ROTATE_MAX_PER_REQUEST` | rotation timeout, global/per-route throttle and per-request cap |
 | `III_ROTATE_HEADERS` | set `0` to stop rotating browser-like identity headers |
 | `III_CURL_IMPERSONATE` | `auto`, explicit path, or empty/`off` (default) for stdlib HTTP; also reads `CURL_IMPERSONATE` when `auto` |
 | `III_CURL_IMPERSONATE_TARGET` | curl-impersonate TLS/HTTP2 profile (default `firefox147`) |
@@ -771,6 +823,8 @@ outside the gretong home; `sync-nine-router` writes timestamped
 Settings in `store/iii.json` (written by `gretong iii set KEY VALUE`):
 `enabled`, `transport`, `direct_user_agent`, `cli`, `profile`, `work`, `exits`, `exit_file`, `timeout_s`,
 `max_parallel`, `max_queue`, `queue_timeout_s`, `limit_cooldown_s`,
+`include_warp`, `include_tor`, `tor_socks_url`, `tor_control_url`,
+`include_usque`, `usque_exits`,
 `exit_policy`, `exit_weights`, `rotate_headers`, `curl_impersonate`,
 `curl_impersonate_target`, `curl_impersonate_targets`, `limit_retry_window_s`,
 `limit_retry_interval_s`, `double_layer_script`,

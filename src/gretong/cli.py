@@ -474,7 +474,7 @@ def cmd_iii(args: list[str]) -> int:
             "exit_file", "fallback_base_url", "fallback_model", "fallback_token",
             "transport", "direct_user_agent", "rotate_script",
             "exit_policy", "curl_impersonate", "curl_impersonate_target",
-            "double_layer_script",
+            "double_layer_script", "tor_socks_url", "tor_control_url",
         }
         int_keys = {
             "timeout_s", "max_parallel", "max_queue", "rotate_max_per_request",
@@ -489,11 +489,12 @@ def cmd_iii(args: list[str]) -> int:
         bool_keys = {
             "direct_first", "verify_cli_models", "strict_models",
             "sync_nine_router", "persist_state", "fallback_first",
-            "include_warp", "rotate_on_limit", "rotate_headers",
+            "include_warp", "include_tor", "include_usque",
+            "rotate_on_limit", "rotate_headers",
         }
         list_keys = {
             "exits", "pinned_models", "exclude_models", "fallback_models",
-            "curl_impersonate_targets",
+            "curl_impersonate_targets", "usque_exits",
         }
         try:
             if key in string_keys:

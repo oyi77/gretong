@@ -1041,6 +1041,27 @@ class EgressSupervisor:
                 return {"kind": "tor", "up": False, "url": url, "control": control,
                         "managed": False, "detail": "waiting for listener", "port": slot.port}
             old_port = slot.port
+            # Adopt a surviving Tor from a previous run on a nearby port pair.
+            for offset in (10, 20, 30, 40, 50):
+                cand = int(pref_port) + offset
+                if cand == old_port or cand <= 0 or cand >= 65535:
+                    continue
+                cand_url = _socks_url(host_for_bind, cand, scheme)
+                if self._probe(cand_url):
+                    slot.port = cand
+                    slot.control_port = int(pref_ctrl) + offset
+                    slot.nonready_since = 0.0
+                    slot.failures = 0
+                    slot.extra["control_ok"] = tcp_open(
+                        slot.extra.get("ctrl_host", ctrl_host), slot.control_port, 0.3
+                    )
+                    self._log(f"tor adopted surviving listener on {cand}")
+                    return {
+                        "kind": "tor", "up": True, "url": cand_url,
+                        "control": f"{slot.extra.get('ctrl_host', ctrl_host)}:{slot.control_port}",
+                        "managed": False, "adopted": True, "port": slot.port,
+                        "pid": 0, "control_port_open": bool(slot.extra.get("control_ok")),
+                    }
             alt_socks = _pick_free_port(host_for_bind, pref_port, avoid={old_port})
             alt_ctrl = _pick_free_port(slot.extra.get("ctrl_host", ctrl_host), pref_ctrl, avoid={slot.control_port, alt_socks})
             if alt_socks and alt_ctrl:
@@ -1250,6 +1271,21 @@ class EgressSupervisor:
                 slot.nonready_since = now
             if now - slot.nonready_since < self._unready_grace_s:
                 return result(False, detail="waiting for listener")
+            # Adopt a surviving listener from a previous run on a nearby port
+            # (detached children outlive gateway restarts) instead of spawning
+            # a fresh copy on yet another port.
+            for offset in (10, 20, 30, 40, 50):
+                cand = int(prefer_offset_base) + offset
+                if cand == slot.port or cand <= 0 or cand >= 65535:
+                    continue
+                cand_url = f"http://{host or '127.0.0.1'}:{cand}"
+                if self._probe(cand_url):
+                    slot.port = cand
+                    url = cand_url
+                    slot.nonready_since = 0.0
+                    slot.failures = 0
+                    self._log(f"{slot_name} adopted surviving listener on {cand}")
+                    return result(True, managed=False, adopted=True)
             alt = _pick_free_port(host, prefer_offset_base, avoid={slot.port})
             if alt and alt != slot.port:
                 self._log(f"{slot_name} port {slot.port} unusable; switching to {alt}")

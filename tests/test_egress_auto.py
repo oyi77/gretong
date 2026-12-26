@@ -697,6 +697,29 @@ class SupervisorTests(_HomeCase):
         self.assertTrue(state["methods"]["tor"]["managed"])
         self.assertIn(f"socks5h://127.0.0.1:{moved_port}", state["urls"])
 
+    def test_adopts_surviving_usque_listener_on_nearby_port(self) -> None:
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        blocker.bind(("127.0.0.1", self.direct_port))
+        blocker.listen(1)
+        self.addCleanup(blocker.close)
+        _write_direct_config(self.home)
+        cfg = self._cfg()
+        orphan_url = f"http://127.0.0.1:{self.direct_port + 10}"
+        ready = {cfg.tor_socks_url, cfg.usque_exits[0], orphan_url}
+        sup, spawner = self._supervisor(
+            cfg, probe=lambda url: url in ready, unready_grace_s=0.0,
+        )
+        state = sup.tick()
+        method = state["methods"]["usque_direct"]
+        self.assertTrue(method["up"])
+        self.assertTrue(method["adopted"])
+        self.assertEqual(method["url"], orphan_url)
+        self.assertEqual(method["port"], self.direct_port + 10)
+        usque_spawns = [c for c in spawner.calls if "usque" in Path(c[0][0]).name]
+        self.assertEqual(usque_spawns, [])
+        self.assertIn(orphan_url, state["urls"])
+
     def test_single_instance_lock_and_lock_release(self) -> None:
         lock_a = es._FileLock(self.home / "egress" / "test.lock")
         lock_b = es._FileLock(self.home / "egress" / "test.lock")

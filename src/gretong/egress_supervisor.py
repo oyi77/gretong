@@ -775,6 +775,8 @@ class EgressSupervisor:
         forwarder_port: int = DEFAULT_FORWARDER_PORT,
         direct_port: int = DEFAULT_USQUE_DIRECT_PORT,
         expected_warp_slots: int = DEFAULT_WARP_SLOTS,
+        warp_dead_grace_s: float = 30.0,
+        warp_rotate_cooldown_s: float = 120.0,
         unready_grace_s: float = 5.0,
     ) -> None:
         self._load_config = load_config or _default_config
@@ -787,6 +789,8 @@ class EgressSupervisor:
         self._forwarder_port = int(forwarder_port)
         self._direct_port = int(direct_port)
         self._expected_warp_slots = int(expected_warp_slots)
+        self._warp_dead_grace_s = max(0.0, float(warp_dead_grace_s))
+        self._warp_rotate_cooldown_s = max(0.0, float(warp_rotate_cooldown_s))
         self._unready_grace_s = max(0.0, float(unready_grace_s))
         self._lock_file = _FileLock(self._egress_dir() / "supervisor.lock")
         self._thread: threading.Thread | None = None
@@ -799,6 +803,9 @@ class EgressSupervisor:
         self._warp_started_at = 0.0
         self._warp_next_attempt = 0.0
         self._warp_failures = 0
+        self._warp_dead_since: dict[int, float] = {}
+        self._warp_rotate_next: dict[int, float] = {}
+        self._warp_rotate_proc: Any = None
         self._register_failures = 0
         self._register_next_attempt = 0.0
         self._last_state: dict[str, Any] = {}
@@ -1374,16 +1381,66 @@ class EgressSupervisor:
             up = bool(url) and self._probe(url)
             if up:
                 alive += 1
+                self._warp_dead_since.pop(number, None)
+            elif url:
+                self._warp_dead_since.setdefault(number, now)
+            else:
+                self._warp_dead_since.pop(number, None)
             slots.append({"slot": number, "url": url, "up": up})
         warp_alive = self._proc_alive(self._warp_proc)
+        rotate_alive = self._proc_alive(self._warp_rotate_proc)
         state: dict[str, Any] = {
             "kind": "warp", "up": alive >= expected, "expected": expected,
             "alive": alive, "slots": slots,
             "topup_running": bool(warp_alive),
             "topup_pid": int(getattr(self._warp_proc, "pid", 0) or 0) if warp_alive else 0,
+            "rotate_running": bool(rotate_alive),
+            "rotate_pid": int(getattr(self._warp_rotate_proc, "pid", 0) or 0) if rotate_alive else 0,
         }
         if alive >= expected:
             return state
+        # A slot whose wireproxy still listens but whose tunnel is dead passes
+        # topup's port/pid check yet fails the protocol probe forever.  Heal
+        # it through rotate.ps1 (the same verified slot restart the engine
+        # uses on 429), one slot at a time and with a cooldown.
+        if rotate_alive:
+            state["detail"] = "rotate running"
+            return state
+        state["rotate_running"] = bool(rotate_alive)
+        if bool(getattr(cfg, "rotate_on_limit", True)) and not warp_alive:
+            for item in slots:
+                number = int(item["slot"])
+                if not item["url"] or item["up"]:
+                    continue
+                if now - self._warp_dead_since.get(number, now) < self._warp_dead_grace_s:
+                    continue
+                if now < self._warp_rotate_next.get(number, 0.0):
+                    continue
+                script = wdir / "rotate.ps1"
+                if not script.is_file():
+                    continue
+                _host, port, _scheme = split_proxy(item["url"])
+                if port <= 0:
+                    continue
+                argv = [
+                    _powershell_exe(), "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", str(script), str(port),
+                ]
+                log_file = self._egress_dir() / "logs" / f"warp-rotate-{number}.log"
+                try:
+                    proc = self._spawn_fn(argv, log_file)
+                except Exception as exc:
+                    self._warp_rotate_next[number] = now + self._warp_rotate_cooldown_s
+                    self._log(f"warp slot {number} rotate start failed: {type(exc).__name__}: {exc}")
+                    continue
+                self._warp_rotate_proc = proc
+                self._warp_rotate_next[number] = now + self._warp_rotate_cooldown_s
+                self._warp_dead_since.pop(number, None)
+                self._log(f"warp slot {number} rotate started pid={getattr(proc, 'pid', 0)} port={port}")
+                state["rotate_running"] = True
+                state["rotate_pid"] = int(getattr(proc, "pid", 0) or 0)
+                state["detail"] = f"rotate slot {number} started"
+                return state
         topup = wdir / "topup.ps1"
         if not topup.is_file():
             state["detail"] = "topup.ps1 missing"

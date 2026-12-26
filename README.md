@@ -280,6 +280,9 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
     fewer than four `proxy-*.conf` slots are alive, the supervisor launches
     `warp/topup.ps1` (missing helper scripts are copied from the repository),
     which registers WARP devices and starts/replaces `wireproxy` listeners.
+    A slot whose `wireproxy` still listens but whose tunnel is dead (it passes
+    topup's port check yet fails the SOCKS protocol probe) is healed through
+    `warp/rotate.ps1 <port>` instead, one slot at a time with a cooldown.
   * **Tor.** `gretong iii set include_tor true` (`III_INCLUDE_TOR=1`)
     auto-detects `tor_socks_url` (default `socks5h://127.0.0.1:9150`) only
     while its SOCKS port is listening and answers the SOCKS5 greeting.

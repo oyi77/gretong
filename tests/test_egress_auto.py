@@ -612,6 +612,45 @@ class SupervisorTests(_HomeCase):
             [f"socks5://127.0.0.1:{p1}", f"socks5://127.0.0.1:{p2}"],
         )
 
+    def test_heals_protocol_dead_warp_slot_via_rotate(self) -> None:
+        wdir = self.home / "warp"
+        wdir.mkdir(parents=True, exist_ok=True)
+        (wdir / "topup.ps1").write_text("# dummy topup\n", encoding="utf-8")
+        (wdir / "rotate.ps1").write_text("# dummy rotate\n", encoding="utf-8")
+        dead_port = _free_port()
+        (wdir / "proxy-1.conf").write_text(
+            "[Socks5]\nBindAddress = 127.0.0.1:%d\n" % dead_port, encoding="utf-8",
+        )
+        cfg = self._cfg(include_warp=True)
+        cfg.rotate_on_limit = True
+        direct_url = f"http://127.0.0.1:{self.direct_port}"
+        ready = {cfg.tor_socks_url, cfg.usque_exits[0], direct_url}
+        spawner = _Spawner()
+        sup, _ = self._supervisor(
+            cfg, spawner=spawner, probe=lambda url: url in ready,
+            expected_warp_slots=1, forwarder_port=0,
+            warp_dead_grace_s=0.0, warp_rotate_cooldown_s=600.0,
+        )
+        state = sup.tick()
+        self.assertEqual(len(spawner.calls), 1)
+        argv = spawner.calls[0][0]
+        self.assertIn(str(wdir / "rotate.ps1"), argv)
+        self.assertEqual(argv[-1], str(dead_port))
+        warp = state["methods"]["warp"]
+        self.assertFalse(warp["up"])
+        self.assertTrue(warp["rotate_running"])
+        self.assertIn("rotate slot 1", warp["detail"])
+        # While the healer runs (and during its cooldown) topup is not spawned.
+        state = sup.tick()
+        self.assertEqual(len(spawner.calls), 1)
+        self.assertEqual(state["methods"]["warp"]["detail"], "rotate running")
+        # Slot recovers: no further spawns, dead tracking cleared.
+        spawner.procs[0].returncode = 0
+        ready.add(f"socks5://127.0.0.1:{dead_port}")
+        state = sup.tick()
+        self.assertTrue(state["methods"]["warp"]["up"])
+        self.assertEqual(len(spawner.calls), 1)
+
     def test_moves_to_alternate_port_when_preferred_listener_is_unusable(self) -> None:
         blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -638,8 +677,15 @@ class SupervisorTests(_HomeCase):
         self.assertFalse(tor_method["up"])
         moved_port = tor_method["port"]
         self.assertNotEqual(moved_port, self.tor_port)
-        state = sup.tick()
-        tor_calls = [c for c in spawner.calls if "tor" in Path(c[0][0]).name]
+        # Tick until Tor spawns (tolerates an ephemeral-port collision in the
+        # full suite forcing one extra port move).
+        tor_calls = []
+        for _ in range(6):
+            state = sup.tick()
+            tor_calls = [c for c in spawner.calls if "tor" in Path(c[0][0]).name]
+            if tor_calls:
+                moved_port = state["methods"]["tor"]["port"]
+                break
         self.assertEqual(len(tor_calls), 1)
         argv = tor_calls[0][0]
         self.assertEqual(argv[argv.index("--SocksPort") + 1], f"127.0.0.1:{moved_port}")

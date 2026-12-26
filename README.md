@@ -54,7 +54,7 @@ workspace, agent prompt, session or CLI involved:
                       │  dynamic catalog (store/iii-models.json)
                       │  direct first, then HTTP/SOCKS5 exits round-robin
                       │  per-route cooldowns + async liveness/protocol probes
-                      │  WARP wireproxy + optional Tor/usque exits
+                      │  WARP/Tor/usque exits (auto-supervised)
                       │  rotate-and-retry on 429
                       ▼
                 POST https://opencode.ai/inference/openai/v1/chat/completions
@@ -191,10 +191,12 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
   `Authorization: Bearer public` and the official CLI's `User-Agent` header
   (`III_DIRECT_USER_AGENT` overrides it); no account, token, workspace or CLI
   is required.  `transport: "direct"` accepts HTTP and SOCKS5/SOCKS4 exits,
-  discovers local WARP wireproxy slots (`warp/*.conf`), and can also opt in to
-  local Tor SOCKS5 and usque/WARP HTTP proxies; WARP and Tor routes can be
-  rotated on upstream `429` (see *WARP route rotation on 429* and *Local egress
-  methods*).  `transport: "cli"` keeps the legacy
+  discovers local WARP wireproxy slots (`warp/*.conf`), and uses local Tor
+  SOCKS5 and usque/WARP HTTP proxies automatically through the zero-config
+  egress supervisor (`auto_egress`, on by default; explicit
+  `include_tor`/`include_usque` discovery is also available); WARP, Tor and
+  usque routes can be rotated on upstream `429` (see *WARP route rotation on
+  429* and *Local egress methods*).  `transport: "cli"` keeps the legacy
   `opencode-cli.exe run --standalone --format json --model opencode/<id> --auto`
   lane (agentic, rooted at `work`, soft-hint parameters and prompt-based tool
   shims) for users who explicitly want it.  The `direct` default is also what
@@ -261,13 +263,23 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
   `transport: "cli"` still excludes SOCKS/WARP exits because the legacy
   `opencode-cli.exe` lane rejects SOCKS (`UnsupportedProxyProtocol`) and needs
   HTTP proxies.
-* **Local egress methods.** Besides Psiphon/HTTP proxies in `exits`, the
-  `direct` transport can use several locally running egress methods.  They are
-  all pooled per request, get their own cooldowns/failover, and remain
-  best-effort (a shared IP can still be rate-limited by upstream):
+* **Local egress methods (automatic).** Besides Psiphon/HTTP proxies in
+  `exits`, the `direct` transport can use several local egress methods.  They
+  are all pooled per request, get their own cooldowns/failover, and remain
+  best-effort (a shared IP can still be rate-limited by upstream).  With
+  `auto_egress` on (default, `III_AUTO_EGRESS=0` to disable), the gateway and
+  relay entry points start one **egress supervisor** per `GRETONG_HOME`,
+  which keeps the local methods alive with no manual steps and publishes the
+  usable exits in `egress/state.json`; the engine merges those URLs into the
+  `direct` pool automatically.  The supervisor adopts an already working
+  local listener instead of binding a second copy, and launches its own
+  detached process when a service is missing or dies:
   * **WARP WireGuard (`warp/*.conf`).** Local `wireproxy` SOCKS5 slots are
     discovered automatically (`include_warp`, default on) and rotated through
-    `warp/rotate.ps1` on limit/dead-tunnel errors as described above.
+    `warp/rotate.ps1` on limit/dead-tunnel errors as described above.  When
+    fewer than four `proxy-*.conf` slots are alive, the supervisor launches
+    `warp/topup.ps1` (missing helper scripts are copied from the repository),
+    which registers WARP devices and starts/replaces `wireproxy` listeners.
   * **Tor.** `gretong iii set include_tor true` (`III_INCLUDE_TOR=1`)
     auto-detects `tor_socks_url` (default `socks5h://127.0.0.1:9150`) only
     while its SOCKS port is listening and answers the SOCKS5 greeting.
@@ -277,29 +289,46 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
     accept empty authentication (if it needs a password/cookie, rotation
     simply fails and the normal cooldown/failover applies).  NEWNYM is
     throttled by `rotate_min_interval_s` and does not change the upstream
-    free-quota reset time.
+    free-quota reset time.  Without `include_tor`, the supervisor still
+    adopts a working listener or starts `tor.exe` (from the bundled desktop
+    `deps/tor`, `PATH`, or `$GRETONG_HOME/bin`) on its own data directory with
+    `--CookieAuthentication 0`, so NEWNYM rotation works; if the preferred
+    port is held by an unusable listener it moves to the next free port pair
+    and publishes that URL instead.
   * **Cloudflare WARP via usque (MASQUE).** `gretong iii set include_usque
     true` (`III_INCLUDE_USQUE=1`) auto-detects HTTP proxy listeners listed in
-    `usque_exits` (`III_USQUE_EXITS`).  The default is the HTTP/2 pre-chained
-    listener `http://127.0.0.1:55102`; add `http://127.0.0.1:41000` if your
-    direct usque QUIC proxy works on that host.  Before a local Tor/usque route
-    is used, an async protocol probe runs (SOCKS greeting or an HTTP `CONNECT`
-    to the inference edge), so a listener whose tunnel is down (for example
-    `CONNECT` returns `503` or stalls) is skipped instead of causing a long
-    request hang; discovery itself only does a fast cached TCP check.  Usque
-    has no built-in rotation hook here.
-  * **Double layer.** A pre-chained local HTTP proxy that is already listening
-    (such as the usque HTTP/2 chain above, or another helper that chains two
-    hops) can be put in `usque_exits`/`exits` and is used like any other
-    exit; gretong does not itself build a WARP-over-Psiphon chain because
-    bundled `wireproxy`/`usque` cannot dial through an upstream proxy.  For
-    your own chained helper use `double_layer_script` as described below.
+    `usque_exits` (`III_USQUE_EXITS`).  The defaults are the direct HTTP/2
+    listener `http://127.0.0.1:41000` and the pre-chained listener
+    `http://127.0.0.1:55102`.  The supervisor adopts a working external
+    listener on those ports, or registers its own WARP device config
+    (`usque register -c $GRETONG_HOME/egress/usque-direct.json -a -n
+    gretong-auto`) when missing and runs `usque http-proxy --http2
+    --always-reconnect` for the direct listener.  Before a local Tor/usque
+    route is used, an async protocol probe runs (SOCKS greeting or an HTTP
+    `CONNECT` to the inference edge), so a listener whose tunnel is down (for
+    example `CONNECT` returns `503` or stalls) is skipped instead of causing a
+    long request hang.
+  * **Double layer (WARP/Psiphon → Cloudflare MASQUE).** The supervisor also
+    runs a small local TCP CONNECT forwarder and writes
+    `egress/usque-chain.json` from the registered device config with
+    `endpoint_h2_v4 = 127.0.0.1`.  The chained `usque http-proxy --http2 ...
+    -P <forwarder_port>` listener then reaches the Cloudflare MASQUE edge
+    through that forwarder, which dials the first usable upstream proxy in
+    order: Psiphon HTTP (`127.0.0.1:8123`, `:8125` or `exits` HTTP entries),
+    then local WARP SOCKS5 slots as fallback.  This gives a real two-hop exit
+    automatically without external helpers; if an external pre-chained
+    listener is already working on the configured port it is adopted as-is.
+    `double_layer_script` (`III_DOUBLE_LAYER_SCRIPT`) remains available for
+    custom chains.
   * **Cloudflare Worker / cloudflared.** A Cloudflare Worker or SSH tunnel
     that exposes an HTTP `CONNECT` proxy can be listed manually in `exits` or
     `exit_file`; `cloudflared`'s local port is a tunnel/metrics endpoint, not
-    a forward proxy, so it is not auto-discovered.  `include_tor` and
-    `include_usque` default to off; enable them explicitly so a machine that
-    merely has Tor/Vision running never gets unexpected routing.
+    a forward proxy, so it is not auto-discovered.  Building a Worker requires
+    account credentials and cannot be fabricated locally.
+  * `include_tor` and `include_usque` default to off as explicit discovery
+    switches, but `auto_egress` (default on) makes the supervised Tor/usque
+    exits available with no flags; both `transport: "cli"` and
+    `auto_egress: false` exclude them.
 * **WARP route rotation on 429.** On quota/limit failures or tunnel/connect
   failures for a rotatable route, the `direct` transport runs the rotation
   script for that route's port (`rotate_on_limit`, default on;
@@ -384,18 +413,22 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
     though a rotation started inside the window can still run for up to
     `rotate_timeout_s`; the engine does not wait when no cooldown can expire
     and no fresh route can be produced.
-  * **Optional double-layer hook.** Bundled `wireproxy`/`usque` cannot dial
-    through an upstream proxy, so WARP-over-Psiphon chaining is **not**
-    available out of the box.  If `double_layer_script`
-    (`III_DOUBLE_LAYER_SCRIPT`) points to your own helper, the engine runs it
-    (throttled by `rotate_min_interval_s`) only when the pool is empty, then
-    re-reads `exit_file` and retries the new chained exits.  The helper must
-    create the chained listeners and write their proxy URLs to `exit_file`.
+  * **Double-layer hook and automatic chain.** The egress supervisor builds
+    the default MASQUE double layer automatically as described in *Local
+    egress methods* (Psiphon/WARP -> local CONNECT forwarder -> usque HTTP/2
+    chain).  Bundled `wireproxy`/`usque` themselves still cannot dial through
+    an upstream proxy, so for a custom chain `double_layer_script`
+    (`III_DOUBLE_LAYER_SCRIPT`) may still point to a helper: the engine runs
+    it (throttled by `rotate_min_interval_s`) only when the pool is empty,
+    then re-reads `exit_file` and retries the new chained exits.  That helper
+    must create the chained listeners and write their proxy URLs to
+    `exit_file`.
   * WARP rotation remains best-effort and shared WARP IPs can still be
     rate-limited; none of these options can bypass an upstream free bucket
-    that is exhausted on every egress.  `/health` exposes `exit_pool`,
-    `identity`, `limit_retry`, `double_layer_script` and `rotation` blocks,
-    and engine stats include `limit_retries`.
+    that is exhausted on every egress.  `/health` exposes `auto_egress`
+    (supervisor state), `exit_pool`, `identity`, `limit_retry`,
+    `double_layer_script` and `rotation` blocks, and engine stats include
+    `limit_retries`.
 * **Gateway fallback.** `iii_fallback_models` in `store/config.json`
   (`GRETONG_III_FALLBACK`, comma-separated) lists Workers AI `@grt/...` models
   that `Gateway.execute` tries automatically when every III attempt fails
@@ -721,6 +754,7 @@ Home defaults to `~/.gretong`; override with `GRETONG_HOME`.
 ├── update.json            {"latest":"1.0.3"} release cache
 ├── proxies.txt            one proxy URL per line (http:// or socks5://)
 ├── rotate.ps1 / rotate.sh optional WARP rotation script
+├── egress/                auto-supervised local exits: state.json, usque-*.json, logs, tor-data
 ├── warp/                  wireproxy *.conf SOCKS5 slots + helper scripts (rotate/topup/up)
 ├── browser/slot-0/        legacy production profile (not used by new farmer runs)
 │                          per-run profiles are temporary browser/slot-N-<hex>/ dirs
@@ -782,6 +816,7 @@ outside the gretong home; `sync-nine-router` writes timestamped
 | `III_EXIT_POLICY` | exit pool policy: `rotate` (default), `sticky` or `random` |
 | `III_EXIT_WEIGHTS` | weights for `random` policy: JSON object or `url=weight;url=weight` |
 | `III_INCLUDE_WARP` | set `1` (default) to auto-discover `warp/*.conf` wireproxy SOCKS5 slots in `direct` mode |
+| `III_AUTO_EGRESS` | set `0` to disable the zero-config local egress supervisor (Tor/usque/WARP auto-start and managed exit URLs; default on) |
 | `III_INCLUDE_TOR` | set `1` to auto-use the local Tor SOCKS5 exit (default off) |
 | `III_TOR_SOCKS`, `III_TOR_CONTROL` | Tor SOCKS5 URL (default `socks5h://127.0.0.1:9150`) and control address (default `127.0.0.1:9151`) for NEWNYM rotation |
 | `III_INCLUDE_USQUE` | set `1` to auto-use local usque/WARP HTTP proxy listeners (default off) |

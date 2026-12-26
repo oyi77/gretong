@@ -503,6 +503,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                 "identity": health.get("identity", {}),
                 "limit_retry": health.get("limit_retry", {}),
                 "double_layer_script": health.get("double_layer_script", ""),
+                "auto_egress": health.get("auto_egress", {}),
                 "rotation": health.get("rotation", {}),
                 "cli": bool(health.get("cli_exists")),
                 "cli_exists": bool(health.get("cli_exists")),
@@ -1250,6 +1251,17 @@ def serve(
     announce: bool = True,
 ) -> int:
     setup_file_logging()
+    supervisor = None
+    try:
+        from .egress_supervisor import EgressSupervisor
+
+        supervisor = EgressSupervisor(load_config=IiiConfig.load)
+        try:
+            supervisor.start()
+        except Exception:
+            pass
+    except Exception:
+        supervisor = None
     runtime = runtime or IiiRuntime()
     server = RelayServer((host, int(port)), runtime)
     server.start_loop()
@@ -1274,6 +1286,11 @@ def serve(
         except Exception:
             pass
         server.stop_loop()
+        if supervisor is not None:
+            try:
+                supervisor.stop()
+            except Exception:
+                pass
     return 0
 
 

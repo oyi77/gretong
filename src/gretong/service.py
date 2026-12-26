@@ -133,11 +133,27 @@ def serve_forever(port: int | None = None, host: str = "127.0.0.1") -> int:
             update_task.cancel()
             await runner.cleanup()
 
+    supervisor = None
+    try:
+        from .egress_supervisor import EgressSupervisor
+
+        supervisor = EgressSupervisor()
+        try:
+            supervisor.start()
+        except Exception:
+            pass
+    except Exception:
+        supervisor = None
     try:
         asyncio.run(_run())
     except KeyboardInterrupt:
         pass
     finally:
+        if supervisor is not None:
+            try:
+                supervisor.stop()
+            except Exception:
+                pass
         clear_pid()
     return 0
 

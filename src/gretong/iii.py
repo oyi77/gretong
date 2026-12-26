@@ -57,6 +57,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable
 from urllib.parse import quote, unquote, urlsplit
 
 from . import __version__
+from .egress_supervisor import managed_exit_urls, managed_method, managed_state
 from .paths import ensure_home, home_dir, store_dir, warp_dir
 from .storelock import exclusive
 
@@ -425,6 +426,10 @@ def _is_local_auto_proxy(cfg: "IiiConfig", proxy: str | None) -> bool:
     for item in getattr(cfg, "usque_exits", None) or []:
         if normalize_exit(item) == route:
             return True
+    if getattr(cfg, "auto_egress", True):
+        for item in managed_exit_urls():
+            if normalize_exit(item) == route:
+                return True
     return False
 
 
@@ -459,6 +464,11 @@ def effective_exits(cfg: "IiiConfig") -> list[str]:
         for url in local_auto_exits(cfg):
             if url not in out:
                 out.append(url)
+        if getattr(cfg, "auto_egress", True):
+            for url in managed_exit_urls():
+                normalized = normalize_exit(url)
+                if normalized and normalized not in out:
+                    out.append(normalized)
     return out
 
 
@@ -500,6 +510,12 @@ class IiiConfig:
     tor_control_url: str = DEFAULT_TOR_CONTROL
     include_usque: bool = False
     usque_exits: list[str] = field(default_factory=lambda: list(DEFAULT_USQUE_EXITS))
+    # Zero-config local egress supervisor: the gateway/relay entry points
+    # keep Tor/usque/WARP alive and add the managed exits published in
+    # ``egress/state.json`` to the direct pool without extra flags.
+    # ``include_tor``/``include_usque`` remain explicit discovery switches
+    # for externally managed listeners.
+    auto_egress: bool = True
     rotate_on_limit: bool = True
     rotate_script: str = ""
     rotate_timeout_s: float = 90.0
@@ -609,7 +625,7 @@ class IiiConfig:
         for key in (
             "direct_first", "verify_cli_models", "strict_models", "sync_nine_router",
             "persist_state", "fallback_first", "include_warp", "include_tor",
-            "include_usque", "rotate_on_limit", "rotate_headers",
+            "include_usque", "rotate_on_limit", "rotate_headers", "auto_egress",
         ):
             if key in raw:
                 setattr(cfg, key, bool(raw[key]))
@@ -722,6 +738,7 @@ class IiiConfig:
             ("include_warp", "III_INCLUDE_WARP"),
             ("include_tor", "III_INCLUDE_TOR"),
             ("include_usque", "III_INCLUDE_USQUE"),
+            ("auto_egress", "III_AUTO_EGRESS"),
             ("rotate_on_limit", "III_ROTATE_ON_LIMIT"),
             ("rotate_headers", "III_ROTATE_HEADERS"),
         ):
@@ -825,6 +842,7 @@ class IiiConfig:
             "tor_control_url": self.tor_control_url,
             "include_usque": self.include_usque,
             "usque_exits": list(self.usque_exits),
+            "auto_egress": self.auto_egress,
             "rotate_on_limit": self.rotate_on_limit,
             "rotate_script": self.rotate_script,
             "rotate_timeout_s": self.rotate_timeout_s,
@@ -2561,11 +2579,18 @@ def _is_tor_exit(cfg: IiiConfig, proxy: str | None) -> bool:
         return True
     route_parts = _host_port(route)
     tor_parts = _host_port(tor)
-    return (
+    if (
         route_parts[1] > 0
         and route_parts == tor_parts
         and route.lower().startswith(("socks5://", "socks5h://", "socks://"))
-    )
+    ):
+        return True
+    if getattr(cfg, "auto_egress", True):
+        method = managed_method("tor")
+        state_url = normalize_exit(method.get("url") or "") if method else ""
+        if state_url and route == state_url:
+            return True
+    return False
 
 
 def _tor_control_endpoint(cfg: IiiConfig, proxy: str | None) -> str:
@@ -2576,7 +2601,15 @@ def _tor_control_endpoint(cfg: IiiConfig, proxy: str | None) -> str:
         return ""
     if not _is_tor_exit(cfg, proxy):
         return ""
-    return str(getattr(cfg, "tor_control_url", "") or "").strip()
+    route = normalize_exit(proxy)
+    tor = normalize_exit(getattr(cfg, "tor_socks_url", "") or "")
+    if tor and _host_port(route)[1] > 0 and _host_port(route) == _host_port(tor):
+        return str(getattr(cfg, "tor_control_url", "") or "").strip()
+    if getattr(cfg, "auto_egress", True):
+        method = managed_method("tor")
+        if method and normalize_exit(method.get("url") or "") == route:
+            return str(method.get("control") or "").strip()
+    return ""
 
 
 def _tor_newnym(control: str, timeout: float = 3.0) -> bool:
@@ -4251,8 +4284,10 @@ class IiiEngine:
                 "interval_s": cfg.limit_retry_interval_s,
             },
             "double_layer_script": cfg.double_layer_script,
+            "auto_egress": managed_state(),
             "rotation": {
                 "enabled": bool(cfg.rotate_on_limit),
+                "auto_egress": bool(cfg.auto_egress),
                 "script": str(script) if script is not None else "",
                 "include_warp": bool(cfg.include_warp),
                 "include_tor": bool(cfg.include_tor),

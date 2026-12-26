@@ -489,7 +489,7 @@ def cmd_iii(args: list[str]) -> int:
         bool_keys = {
             "direct_first", "verify_cli_models", "strict_models",
             "sync_nine_router", "persist_state", "fallback_first",
-            "include_warp", "include_tor", "include_usque",
+            "include_warp", "include_tor", "include_usque", "auto_egress",
             "rotate_on_limit", "rotate_headers",
         }
         list_keys = {

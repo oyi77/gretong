@@ -630,6 +630,7 @@ class Gateway:
                     "identity": h.get("identity", {}),
                     "limit_retry": h.get("limit_retry", {}),
                     "double_layer_script": h.get("double_layer_script", ""),
+                    "auto_egress": h.get("auto_egress", {}),
                     "rotation": h.get("rotation", {}),
                     "stats": h.get("stats", {}),
                     "cooldowns": h.get("cooldowns", {}),

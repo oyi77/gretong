@@ -73,6 +73,27 @@ function Stop-GuardProcess {
     } catch {}
 }
 
+function Test-GuardStale {
+    # Restart when the running process predates the newest gretong source file
+    # so code updates (including egress supervisor fixes) apply automatically.
+    param([int]$Port, [string]$Pattern)
+    $owner = 0
+    try {
+        $conn = Get-NetTCPConnection -State Listen -LocalPort $Port -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($conn) { $owner = [int]$conn.OwningProcess }
+    } catch {}
+    if ($owner -le 0 -or $owner -eq $PID) { return $false }
+    try {
+        $info = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $owner) -ErrorAction SilentlyContinue
+        if (-not $info -or -not $info.CommandLine -or ($info.CommandLine -notmatch $Pattern)) { return $false }
+        $proc = Get-Process -Id $owner -ErrorAction Stop
+        $newest = Get-ChildItem -LiteralPath (Join-Path $Src 'gretong') -Filter '*.py' -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if ($newest -and ($newest.LastWriteTime -gt $proc.StartTime.AddSeconds(1))) { return $true }
+    } catch {}
+    return $false
+}
+
 function Test-GuardHttp([string]$Url) {
     if (Test-ServiceOk $Url) { return $true }
     Start-Sleep -Milliseconds 1500
@@ -80,8 +101,10 @@ function Test-GuardHttp([string]$Url) {
 }
 
 # ---- gateway (:20218) ----
-if (-not (Test-GuardHttp 'http://127.0.0.1:20218/health')) {
-    Write-GuardLog 'gateway :20218 unhealthy -> restarting'
+$gwStale = Test-GuardStale -Port 20218 -Pattern 'gretong.*serve'
+if ($gwStale -or -not (Test-GuardHttp 'http://127.0.0.1:20218/health')) {
+    if ($gwStale) { Write-GuardLog 'gateway :20218 stale source -> restarting' }
+    else { Write-GuardLog 'gateway :20218 unhealthy -> restarting' }
     Stop-GuardProcess -Port 20218 -Pattern 'gretong.*serve'
     try {
         Start-Process -FilePath $Python `
@@ -96,11 +119,13 @@ if (-not (Test-GuardHttp 'http://127.0.0.1:20218/health')) {
 }
 
 # ---- LAN relay (:30201, Workers-first) ----
-if (-not (Test-GuardHttp 'http://127.0.0.1:30201/health')) {
+$lanStale = Test-GuardStale -Port 30201 -Pattern 'gretong.*relay'
+if ($lanStale -or -not (Test-GuardHttp 'http://127.0.0.1:30201/health')) {
     if (Test-Path -LiteralPath $TokenFile) {
         $token = (Get-Content -LiteralPath $TokenFile -Raw).Trim()
         if ($token) {
-            Write-GuardLog 'LAN relay :30201 unhealthy -> restarting'
+            if ($lanStale) { Write-GuardLog 'LAN relay :30201 stale source -> restarting' }
+            else { Write-GuardLog 'LAN relay :30201 unhealthy -> restarting' }
             Stop-GuardProcess -Port 30201 -Pattern 'gretong.*relay'
             $env:III_RELAY_TOKEN = $token
             $env:III_FALLBACK_FIRST = '1'

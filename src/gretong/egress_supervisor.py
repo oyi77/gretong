@@ -871,24 +871,36 @@ class EgressSupervisor:
 
     # ---------------------------------------------------------- lifecycle
     def start(self) -> bool:
+        """Start supervising; ``True`` only when this process owns the lock.
+
+        A second gateway/relay process still starts its thread in standby
+        mode and takes over automatically when the owner exits (the file
+        lock is released by the OS on process death).
+        """
         if self._thread is not None and self._thread.is_alive():
-            return True
-        if not self._lock_file.acquire():
-            return False
+            return self._lock_file.held
+        owned = self._lock_file.acquire()
         try:
             self._egress_dir().mkdir(parents=True, exist_ok=True)
         except OSError:
             pass
+        if not owned:
+            self._log("egress supervisor standby (another gretong process owns it)")
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._run, name="gretong-egress-supervisor", daemon=True
         )
         self._thread.start()
-        return True
+        return owned
 
     def _run(self) -> None:
         try:
             while not self._stop.is_set():
+                if not self._lock_file.held:
+                    if not self._lock_file.acquire():
+                        self._stop.wait(self.interval)
+                        continue
+                    self._log("egress supervisor took over")
                 try:
                     self.tick()
                 except Exception as exc:  # keep supervising no matter what

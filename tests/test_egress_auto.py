@@ -722,6 +722,22 @@ class SupervisorTests(_HomeCase):
         self.assertTrue(third.start())
         third.stop()
 
+    def test_standby_supervisor_takes_over_when_owner_stops(self) -> None:
+        cfg = self._cfg(auto_egress=False)
+        first = es.EgressSupervisor(load_config=lambda: cfg, home=self.home, interval=0.2)
+        standby = es.EgressSupervisor(load_config=lambda: cfg, home=self.home, interval=0.2)
+        self.addCleanup(standby.stop)
+        self.assertTrue(first.start())
+        self.assertFalse(standby.start())
+        self.assertFalse(standby._lock_file.held)
+        first.stop()
+        deadline = time.time() + 5.0
+        while time.time() < deadline and not standby._lock_file.held:
+            time.sleep(0.05)
+        self.assertTrue(standby._lock_file.held)
+        standby.stop()
+        self.assertFalse(standby._lock_file.held)
+
 
 if __name__ == "__main__":
     unittest.main()

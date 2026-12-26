@@ -318,8 +318,9 @@ def cmd_pool(args: list[str]) -> int:
             state = acc.state
             if state == "parked" and acc.until and acc.until <= now:
                 state = "healthy (cooldown over)"
-            model = getattr(acc, "raw", "") or ""
-            print(f"{acc.id}  {acc.email or '-'}  account={acc.account_id or '-'}  uses={acc.uses}  {state}  {model}".rstrip())
+            error = (acc.last_error or "").replace("\n", " ").strip()
+            detail = f"  error={error[:80]}" if error else ""
+            print(f"{acc.id}  {acc.email or '-'}  account={acc.account_id or '-'}  uses={acc.uses}  {state}{detail}".rstrip())
         return 0
     if action == "add":
         opts: dict[str, str] = {}
@@ -346,6 +347,19 @@ def cmd_pool(args: list[str]) -> int:
             return _err(f"no account {args[1]}")
         print("account removed")
         return 0
+    if action in ("requeue", "unburn", "restore"):
+        target = args[1].strip() if len(args) > 1 else ""
+        if not target:
+            return _err("usage: gretong pool requeue ACCOUNT_ID | --burned")
+        if target in ("--burned", "burned"):
+            count = pool.requeue(burned_only=True)
+            print(f"requeued {count} burned account(s)")
+            return 0
+        count = pool.requeue(target)
+        if not count:
+            return _err(f"no parked/burned account {target} (or already healthy)")
+        print("account requeued")
+        return 0
     if action == "refresh":
         import asyncio
 
@@ -354,7 +368,7 @@ def cmd_pool(args: list[str]) -> int:
             return _err("gretong: could not refresh the model catalog (add an account first)")
         print(f"catalog refreshed: {len(ids)} model(s)")
         return 0
-    return _err(f"unknown pool action: {action} (use list, add, rm or refresh)")
+    return _err(f"unknown pool action: {action} (use list, add, rm, requeue or refresh)")
 
 
 def cmd_farm(args: list[str]) -> int:

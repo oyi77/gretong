@@ -34,7 +34,8 @@ available or used.
             ┌────────────────────────────────────────────────────┐
             │  account pool (store/pool.enc, AES-256-GCM)        │
             │   least-used healthy account, cooldown on 429,     │
-            │   burned on 401/403                                │
+            │   transient 401/403/5xx parked, burned only on     │
+            │   clear credential failures                        │
             └───────────────┬────────────────────────────────────┘
                             ▼
      Workers AI OpenAI-compatible endpoint (Cloudflare)
@@ -159,6 +160,7 @@ gretong update [--check]   check for / explain how to install a newer release
 gretong pool list          list accounts in the encrypted pool
 gretong pool add --token cfut_... --account-id <id> [--email ...]
 gretong pool rm ACCOUNT_ID
+gretong pool requeue ACCOUNT_ID | --burned   return parked/burned accounts to the pool
 gretong pool refresh       refresh the model catalog using a pooled account
 gretong farm [once]        run one farming round in the foreground
 gretong iii [status]       show III engine, catalog, exits, cooldowns and stats
@@ -227,13 +229,21 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
   route, unless a bounded limit-retry window is configured.  Cooldowns are
   persisted to `store/iii-cooldowns.json` (disable with
   `persist_state=false` / `III_PERSIST_STATE=0`) so a gateway or relay restart
-  does not immediately retry an exhausted route.
+  does not immediately retry an exhausted route.  The shared cooldown file is
+  updated as a locked read-merge-write (and refreshed before routing), so the
+  gateway and relay cannot overwrite each other's cooldowns; recovering a route
+  drops only that route's entry.
 * **Bounded queue.** `max_parallel` (`III_MAX_PARALLEL`) bounds concurrent
   upstream attempts (HTTP requests or CLI runs); `max_queue` (`III_MAX_QUEUE`,
   default 64) bounds waiters and
   `queue_timeout_s` (`III_QUEUE_TIMEOUT`, default 20 s) bounds how long a
   request may wait for a slot.  Overflow or timeout answers `429` with
-  `Retry-After` instead of growing memory unboundedly.
+  `Retry-After` instead of growing memory unboundedly.  A work slot is held
+  only for the actual upstream attempt (and, once committed, for a live
+  stream), never while waiting, sleeping between limit-retry rounds or
+  rotating an exit.  Streaming responses use a bounded queue with
+  backpressure to the upstream socket/process, so a slow client cannot make
+  memory grow without bound.
 * **Exit lists.** `exits` accepts comma-separated or list values (bare
   `host:port` defaults to `http://`).  `exit_file` (`III_EXITS_FILE`) adds one
   or more proxy URLs per line (`#` comments allowed, comma lists accepted) and
@@ -361,11 +371,33 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
   therefore carry each other's traffic.  When no Workers account is available
   but parked accounts are still cooling, `Upstream` reports the remaining wait
   and the gateway answers `429` + `Retry-After` instead of a bare `503`.
+* **Account park vs burn.** Only clear credential failures (a bare `401`,
+  permanent auth error codes/phrases) mark an account `burned`.  Other
+  `401`/`403`/WAF pages park the account for `15` minutes (or an explicit
+  shorter/longer `Retry-After`), and unexpected `5xx`, network errors or
+  malformed `2xx` responses park it for `30` seconds.  A daily free-quota
+  failure (`4006` / "daily free allocation" / "10,000 neurons", even inside an
+  HTTP `200` error envelope) is normalised to upstream `429` and parks the
+  account until the next `00:00 UTC` (`07:00` WIB), or longer if upstream sent
+  a longer `Retry-After`.  A late success never revives a burned account or
+  clears an active park recorded by another request; recover accounts
+  explicitly with `gretong pool requeue ACCOUNT_ID` or `--burned`.  Account
+  writes are serialised with a cross-process lock.
+* **Stream prefetch and error envelopes.** Before a streaming request commits
+  to an account, the first SSE bytes are inspected within the request timeout.
+  A JSON error envelope, an SSE error event, an empty stream or a missing
+  `choices` list is classified like the matching HTTP failure, so the request
+  can fail over to the next account/model instead of returning a `200` that is
+  really an error.  Non-stream `200` bodies are also rejected when they are an
+  error envelope or lack `choices`.  Errors after a stream has committed are
+  emitted as an error event rather than ending like a normal completion.
 * **Gateway integration.** `GET /v1/models` lists the live `@grt/iii/<id>`
   models, `POST /v1/chat/completions` (stream and JSON) and
   `POST /v1/messages` work, combos can mix Workers AI and III members, and
   `GET /health` includes an `iii` section (CLI, model count, exits, stats,
-  cooldowns) plus `pool` account counts.  Unknown `@grt/iii/...` names answer
+  cooldowns) plus `pool` account counts; it answers `200` with `"status":"ok"`
+  when healthy and `503` with `"status":"degraded"` and an `errors` list when
+  the pool or III health probe fails.  Unknown `@grt/iii/...` names answer
   `404 GRT_MODEL_GONE`.
 * **Multimodal attachments.** In `direct` mode, OpenAI-style `image_url` parts
   (base64 `data:` URLs or `http(s)` URLs) are forwarded untouched to the
@@ -462,7 +494,14 @@ next fallback model and then the direct III lane.  If the fallback is not
 configured or every model fails, the relay answers with the original
 `429`/`503` payload and `Retry-After`.  `/health` reports `max_queue`, `queue`,
 `limit_cooldown_s`, the `rotation` configuration and `fallback` state
-(including `first` and the `models` list).
+(including `first` and the `models` list), and answers `503` with `"ok":false`
+if the runtime health probe fails.  Streaming responses pass through a bounded
+queue with backpressure; if the client disconnects or the upstream stream
+fails after headers were sent, the pump is cancelled and upstream chunks are
+always closed, and an upstream failure is sent to the client as an SSE error
+event (`RELAY_STREAM_FAILED`) instead of a clean end.  The fallback SSE peek
+is bounded in bytes, line length and time so a malformed stream cannot hang
+the relay.
 
 **Workers-first mode for remote clients.** The default relay now serves III
 through the stateless `direct` transport, so prompts from another device or

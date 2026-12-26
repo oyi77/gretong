@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from .paths import ensure_home, store_dir
+from .storelock import exclusive
 
 MAGIC = b"GRT2"
 AAD = b"gretong-pool-v2"
@@ -64,18 +65,39 @@ class Account:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "Account":
+        def number(key: str, default: float | None = None) -> float | None:
+            value = raw.get(key)
+            if value is None or isinstance(value, bool):
+                return default
+            try:
+                parsed = float(value)
+            except (TypeError, ValueError):
+                return default
+            return parsed if parsed == parsed else default
+
+        added = number("added_at")
+        used = number("last_used_at")
+        until = number("until")
+        uses = number("uses", 0.0) or 0.0
+        state = str(raw.get("state") or "healthy").strip().lower()
+        if state not in ("healthy", "parked", "burned"):
+            state = "parked"
+            until = time.time() + 300.0
+        if state == "parked" and (until is None or until <= 0):
+            until = time.time() + 300.0
+        last_error = raw.get("last_error")
         return cls(
             id=str(raw.get("id") or uuid.uuid4().hex),
-            email=str(raw.get("email", "")),
-            password=str(raw.get("password", "")),
-            api_token=str(raw.get("api_token", "")),
-            account_id=str(raw.get("account_id", "")),
-            added_at=float(raw.get("added_at") or time.time()),
-            last_used_at=(float(raw["last_used_at"]) if raw.get("last_used_at") else None),
-            uses=int(raw.get("uses") or 0),
-            state=str(raw.get("state") or "healthy"),
-            until=(float(raw["until"]) if raw.get("until") else None),
-            last_error=(str(raw["last_error"]) if raw.get("last_error") else None),
+            email=str(raw.get("email") or ""),
+            password=str(raw.get("password") or ""),
+            api_token=str(raw.get("api_token") or ""),
+            account_id=str(raw.get("account_id") or ""),
+            added_at=added if added and added > 0 else time.time(),
+            last_used_at=used if used and used > 0 else None,
+            uses=max(0, int(uses)),
+            state=state,
+            until=until if until and until > 0 else None,
+            last_error=(str(last_error) if last_error else None),
             source=str(raw.get("source") or "farm"),
         )
 
@@ -83,8 +105,8 @@ class Account:
         now = time.time() if now is None else now
         if self.state == "burned" or not self.api_token or not self.account_id:
             return False
-        if self.state == "parked" and self.until and self.until > now:
-            return False
+        if self.state == "parked":
+            return self.until is not None and self.until <= now
         return True
 
 
@@ -184,19 +206,19 @@ class Pool:
             return self.vault.load()
 
     def ensure_file(self) -> None:
-        with self._lock:
+        with self._lock, exclusive(self.vault.path):
             if not self.vault.exists():
                 self.vault.save([])
 
     def add(self, account: Account) -> Account:
-        with self._lock:
+        with self._lock, exclusive(self.vault.path):
             items = self.vault.load()
             items.append(account)
             self.vault.save(items)
             return account
 
     def update(self, account_id: str, **fields: Any) -> Account | None:
-        with self._lock:
+        with self._lock, exclusive(self.vault.path):
             items = self.vault.load()
             found = None
             for acc in items:
@@ -211,7 +233,7 @@ class Pool:
             return found
 
     def remove(self, account_id: str) -> bool:
-        with self._lock:
+        with self._lock, exclusive(self.vault.path):
             items = self.vault.load()
             kept = [a for a in items if a.id != account_id]
             if len(kept) == len(items):
@@ -231,22 +253,30 @@ class Pool:
 
     def mark_success(self, account_id: str) -> Account | None:
         now = time.time()
-        with self._lock:
+        with self._lock, exclusive(self.vault.path):
             items = self.vault.load()
             for acc in items:
                 if acc.id == account_id:
                     acc.uses += 1
                     acc.last_used_at = now
-                    acc.state = "healthy"
-                    acc.until = None
-                    acc.last_error = None
+                    # A late success from an in-flight request must never revive
+                    # an account that was burned or actively parked by another
+                    # request in the meantime.  Expired parks are cleared.
+                    if acc.state == "burned":
+                        pass
+                    elif acc.state == "parked" and acc.until and acc.until > now:
+                        pass
+                    else:
+                        acc.state = "healthy"
+                        acc.until = None
+                        acc.last_error = None
                     self.vault.save(items)
                     return acc
         return None
 
     def park(self, account_id: str, seconds: float, reason: str = "") -> Account | None:
         now = time.time()
-        with self._lock:
+        with self._lock, exclusive(self.vault.path):
             items = self.vault.load()
             for acc in items:
                 if acc.id == account_id:
@@ -258,7 +288,7 @@ class Pool:
         return None
 
     def burn(self, account_id: str, reason: str = "") -> Account | None:
-        with self._lock:
+        with self._lock, exclusive(self.vault.path):
             items = self.vault.load()
             for acc in items:
                 if acc.id == account_id:
@@ -269,12 +299,44 @@ class Pool:
                     return acc
         return None
 
+    def requeue(self, account_id: str | None = None, *, burned_only: bool = False) -> int:
+        """Return parked/burned accounts to the selectable healthy state.
+
+        ``account_id`` targets one account; ``burned_only=True`` with no id
+        requeues every burned account.  A false-positive burn (for example a
+        transient edge 403) can therefore be recovered without re-farming.
+        """
+        target = (account_id or "").strip()
+        if not target and not burned_only:
+            return 0
+        with self._lock, exclusive(self.vault.path):
+            items = self.vault.load()
+            changed = 0
+            for acc in items:
+                if target and acc.id != target:
+                    continue
+                if burned_only and acc.state != "burned":
+                    continue
+                if acc.state == "healthy" and acc.until is None and acc.last_error is None:
+                    continue
+                acc.state = "healthy"
+                acc.until = None
+                acc.last_error = None
+                changed += 1
+            if changed:
+                self.vault.save(items)
+            return changed
+
     def stats(self) -> dict[str, int]:
         now = time.time()
         items = self.accounts()
+        burned = sum(1 for a in items if a.state == "burned")
+        parked = sum(1 for a in items if a.state == "parked" and not a.available(now))
+        healthy = sum(1 for a in items if a.state != "burned" and a.available(now))
         return {
             "total": len(items),
-            "healthy": sum(1 for a in items if a.available(now)),
-            "parked": sum(1 for a in items if a.state == "parked" and a.available(now) is False and a.api_token),
-            "burned": sum(1 for a in items if a.state == "burned"),
+            "healthy": healthy,
+            "parked": parked,
+            "burned": burned,
+            "invalid": max(0, len(items) - healthy - parked - burned),
         }

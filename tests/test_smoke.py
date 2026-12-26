@@ -115,7 +115,11 @@ class VaultTests(BaseCase):
         self.assertEqual(got.id, acc.id)
         pool.park(acc.id, 60, "rate limited")
         self.assertIsNone(pool.acquire())
+        # A late success must not clear an active cooldown set by another
+        # request; explicit requeue (or cooldown expiry) restores availability.
         pool.mark_success(acc.id)
+        self.assertIsNone(pool.acquire())
+        self.assertEqual(pool.requeue(acc.id), 1)
         self.assertIsNotNone(pool.acquire())
         pool.burn(acc.id, "bad token")
         self.assertEqual(pool.stats()["burned"], 1)

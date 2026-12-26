@@ -34,6 +34,7 @@ import aiohttp
 
 from . import __version__
 from .paths import ensure_home, store_dir
+from .storelock import exclusive
 
 USER_AGENT = f"gretong/{__version__}"
 DEFAULT_COOL_SECONDS = 6 * 3600.0
@@ -88,10 +89,11 @@ class MailStore:
                 pass
 
     def _update(self, fn) -> dict[str, Any]:
-        data = self.load()
-        fn(data)
-        self.save(data)
-        return data
+        with exclusive(self.path):
+            data = self.load()
+            fn(data)
+            self.save(data)
+            return data
 
     def remember_domains(self, domains: list[str]) -> None:
         self._update(lambda d: d.__setitem__("domains", sorted(set(d["domains"]) | set(domains))))

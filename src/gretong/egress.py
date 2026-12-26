@@ -35,6 +35,7 @@ import aiohttp
 
 from . import __version__
 from .paths import ensure_home, home_dir, proxies_file, store_dir, warp_dir
+from .storelock import exclusive
 
 USER_AGENT = f"gretong/{__version__}"
 PROBE_URLS = [
@@ -47,6 +48,9 @@ PROBE_URLS = [
 PROBE_URL = PROBE_URLS[0]
 ROUTE_COOLDOWN_S = 180.0
 NETWORK_COOLDOWN_S = 6 * 3600.0
+# Wall-clock budget for one rotation script run; the child is killed and
+# reaped when it expires or the caller is cancelled.
+ROTATE_TIMEOUT_S = 90.0
 
 try:  # optional dependency for SOCKS5 routes
     from aiohttp_socks import ProxyConnector as _ProxyConnector  # type: ignore
@@ -175,6 +179,16 @@ class BurnStore:
         self.dir = directory or store_dir()
         self.path = self.dir / "burned.json"
 
+    def _preserve_corrupt(self) -> None:
+        """Keep a copy of an unparseable burned.json before it is replaced."""
+        backup = self.path.with_name(self.path.name + ".corrupt")
+        try:
+            if backup.exists():
+                return
+            backup.write_bytes(self.path.read_bytes())
+        except OSError:
+            pass
+
     def load(self) -> dict[str, Any]:
         base: dict[str, Any] = {"routes": {}, "networks": {}, "observed": {}}
         if not self.path.exists():
@@ -182,12 +196,15 @@ class BurnStore:
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except Exception:
+            self._preserve_corrupt()
             return base
-        if isinstance(raw, dict):
-            for key in base:
-                value = raw.get(key)
-                if isinstance(value, dict):
-                    base[key] = value
+        if not isinstance(raw, dict):
+            self._preserve_corrupt()
+            return base
+        for key in base:
+            value = raw.get(key)
+            if isinstance(value, dict):
+                base[key] = value
         # Normalise legacy v3 entries where the value is a bare expiry epoch or
         # a plain string (old ``observed`` mapped slot -> ip).
         for ip, value in list(base["networks"].items()):
@@ -219,42 +236,46 @@ class BurnStore:
     def observe(self, route: Route) -> None:
         if not route.ip:
             return
-        data = self.load()
-        data["observed"][route.ip] = {"route": route.label, "at": time.time()}
-        self.save(data)
+        with exclusive(self.path):
+            data = self.load()
+            data["observed"][route.ip] = {"route": route.label, "at": time.time()}
+            self.save(data)
 
     def burn_route(self, route: Route, reason: str, seconds: float = ROUTE_COOLDOWN_S, burn_network: bool = True) -> None:
-        data = self.load()
-        now = time.time()
-        data["routes"][route.label] = {"until": now + seconds, "reason": reason[:300], "at": now}
-        if burn_network and route.ip:
-            data["networks"][route.ip] = {"until": now + NETWORK_COOLDOWN_S, "reason": reason[:300], "at": now}
-        self.save(data)
+        with exclusive(self.path):
+            data = self.load()
+            now = time.time()
+            data["routes"][route.label] = {"until": now + seconds, "reason": reason[:300], "at": now}
+            if burn_network and route.ip:
+                data["networks"][route.ip] = {"until": now + NETWORK_COOLDOWN_S, "reason": reason[:300], "at": now}
+            self.save(data)
 
     def park_route(self, route: Route, reason: str, seconds: float = ROUTE_COOLDOWN_S) -> None:
         """Temporarily cool a route without marking its network burned."""
         if route.is_direct:
             return
-        data = self.load()
-        now = time.time()
-        data["routes"][route.label] = {"until": now + seconds, "reason": reason[:300], "at": now}
-        self.save(data)
+        with exclusive(self.path):
+            data = self.load()
+            now = time.time()
+            data["routes"][route.label] = {"until": now + seconds, "reason": reason[:300], "at": now}
+            self.save(data)
 
     def clear_route(self, route: Route) -> None:
         """Remove a parked/burned route entry (used after WARP rotation)."""
-        data = self.load()
-        changed = False
-        if route.label in data["routes"]:
-            del data["routes"][route.label]
-            changed = True
-        port = route.port
-        if port:
-            endpoints = {f"{route.kind}://{route.endpoint[1]}:{port}"}
-            for label in [k for k in data["routes"] if k in endpoints]:
-                del data["routes"][label]
+        with exclusive(self.path):
+            data = self.load()
+            changed = False
+            if route.label in data["routes"]:
+                del data["routes"][route.label]
                 changed = True
-        if changed:
-            self.save(data)
+            port = route.port
+            if port:
+                endpoints = {f"{route.kind}://{route.endpoint[1]}:{port}"}
+                for label in [k for k in data["routes"] if k in endpoints]:
+                    del data["routes"][label]
+                    changed = True
+            if changed:
+                self.save(data)
 
     def route_burned(self, route: Route, now: float | None = None) -> bool:
         now = time.time() if now is None else now
@@ -285,11 +306,12 @@ class BurnStore:
 
     def prune(self) -> None:
         now = time.time()
-        data = self.load()
-        for key in ("routes", "networks"):
-            data[key] = {k: v for k, v in data[key].items() if isinstance(v, dict) and float(v.get("until", 0) or 0) > now}
-        data["observed"] = {k: v for k, v in data["observed"].items() if isinstance(v, dict) and now - float(v.get("at", 0) or 0) < 7 * 86400}
-        self.save(data)
+        with exclusive(self.path):
+            data = self.load()
+            for key in ("routes", "networks"):
+                data[key] = {k: v for k, v in data[key].items() if isinstance(v, dict) and float(v.get("until", 0) or 0) > now}
+            data["observed"] = {k: v for k, v in data["observed"].items() if isinstance(v, dict) and now - float(v.get("at", 0) or 0) < 7 * 86400}
+            self.save(data)
 
 
 _BIND_RE = re.compile(r"^\s*BindAddress\s*=\s*(\S+)\s*$", re.IGNORECASE)
@@ -464,11 +486,30 @@ class Egress:
             self._last_rotate = time.time()
             self.stats["rotations"] += 1
             argv = _script_argv(script, target)
+            proc: asyncio.subprocess.Process | None = None
             try:
-                proc = await asyncio.create_subprocess_exec(*argv, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-                await asyncio.wait_for(proc.wait(), timeout=90)
+                proc = await asyncio.create_subprocess_exec(
+                    *argv,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(proc.wait(), timeout=ROTATE_TIMEOUT_S)
                 ok = proc.returncode == 0
-            except Exception:
+            except BaseException as exc:
+                # Timeout or cancellation must not leave the rotation child
+                # running in the background.
+                if proc is not None and proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=5.0)
+                    except Exception:
+                        pass
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
                 ok = False
             if ok and target is not None and not target.is_direct:
                 self.burn_store.clear_route(target)

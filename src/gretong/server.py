@@ -344,21 +344,41 @@ class Gateway:
 
         diag_log("chat-ok", status=200, latency_ms=int((time.time() - started) * 1000))
         if stream and result.chunks is not None:
+            chunks = result.chunks
             resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
-            await resp.prepare(request)
+            stream_error = ""
             try:
-                async for chunk in result.chunks:
-                    await resp.write(chunk)
-            except Exception:
-                pass
-            finally:
-                closer = getattr(result.chunks, "aclose", None)
-                if closer is not None:
+                await resp.prepare(request)
+                try:
+                    async for chunk in chunks:
+                        await resp.write(chunk)
+                except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                    raise
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    stream_error = f"{exc.__class__.__name__}: {exc}"
+                if stream_error:
+                    # A committed stream cannot change its status code, so
+                    # surface the failure as an SSE error event instead of
+                    # ending cleanly as if the answer were complete.
+                    payload = {
+                        "error": {
+                            "type": "upstream_error",
+                            "code": "UPSTREAM_STREAM_FAILED",
+                            "message": stream_error[:300],
+                        }
+                    }
                     try:
-                        await closer()
+                        await resp.write(("data: " + _compact(payload) + "\n\n").encode("utf-8"))
                     except Exception:
                         pass
-            await resp.write_eof()
+                try:
+                    await resp.write_eof()
+                except Exception:
+                    pass
+            finally:
+                await _close_stream(chunks)
             return resp
         return web.Response(text=_compact(result.data), content_type="application/json")
 
@@ -396,9 +416,16 @@ class Gateway:
         diag_log("messages-ok", status=200, latency_ms=int((time.time() - started) * 1000))
         if stream:
             resp = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
-            await resp.prepare(request)
-            await self._stream_anthropic(resp, model, result)
-            await resp.write_eof()
+            try:
+                await resp.prepare(request)
+                await self._stream_anthropic(resp, model, result)
+                try:
+                    await resp.write_eof()
+                except Exception:
+                    pass
+            finally:
+                if result.chunks is not None:
+                    await _close_stream(result.chunks)
             return resp
         return web.Response(text=_compact(openai_to_anthropic(result.data or {}, model)), content_type="application/json")
 
@@ -506,6 +533,7 @@ class Gateway:
                     })
 
         chunks_iter: AsyncIterator[bytes] = result.chunks or _empty_iter()
+        stream_error: dict[str, Any] | None = None
         try:
             async for chunk in chunks_iter:
                 buffer += chunk.decode("utf-8", "replace")
@@ -522,9 +550,8 @@ class Gateway:
                     except Exception:
                         continue
                     if isinstance(event, dict) and "error" in event:
-                        await _sse(resp, "error", anthropic_error(event))
-                        await _sse(resp, "message_stop", {"type": "message_stop"})
-                        return
+                        stream_error = anthropic_error(event)
+                        break
                     for choice in event.get("choices", []) if isinstance(event, dict) else []:
                         delta = choice.get("delta", {}) or {}
                         text = delta.get("content")
@@ -549,15 +576,26 @@ class Gateway:
                     usage = event.get("usage") if isinstance(event, dict) else None
                     if isinstance(usage, dict) and usage.get("completion_tokens"):
                         output_tokens = int(usage["completion_tokens"])
-        except Exception:
-            pass
+                if stream_error is not None:
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            stream_error = {
+                "type": "error",
+                "error": {
+                    "type": "api_error",
+                    "message": f"upstream stream failed: {exc.__class__.__name__}: {str(exc)[:200]}",
+                },
+            }
         finally:
-            closer = getattr(chunks_iter, "aclose", None)
-            if closer is not None:
-                try:
-                    await closer()
-                except Exception:
-                    pass
+            await _close_stream(chunks_iter)
+        if stream_error is not None:
+            # Do not emit a normal message_delta/message_stop after a failed
+            # stream: clients must see the error event, not a clean finish.
+            await _sse(resp, "error", stream_error)
+            await _sse(resp, "message_stop", {"type": "message_stop"})
+            return
         await close_text()
         await close_tools()
         if not had_block:
@@ -574,10 +612,12 @@ class Gateway:
 
     async def handle_health(self, request: web.Request) -> web.Response:
         info: dict[str, Any] = {"status": "ok", "version": __version__}
+        errors: list[str] = []
         try:
             info["pool"] = self.pool.stats()
         except Exception as exc:
             info["pool"] = {"error": str(exc)[:200]}
+            errors.append(f"pool: {str(exc)[:200]}")
         if self.iii.enabled():
             try:
                 h = await self.iii.engine.health()
@@ -596,17 +636,22 @@ class Gateway:
                 }
             except Exception as exc:
                 info["iii"] = {"enabled": True, "error": str(exc)[:200]}
+                errors.append(f"iii: {str(exc)[:200]}")
         else:
             info["iii"] = {"enabled": False}
+        if errors:
+            info["status"] = "degraded"
+            info["errors"] = errors
+            return web.Response(status=503, text=_compact(info), content_type="application/json")
         return web.Response(text=_compact(info), content_type="application/json")
 
     # --------------------------------------------------------------- lifecycle
     async def on_startup(self, app: web.Application) -> None:
         self.pool.ensure_file()
-        cfg = self.config()
         await self.iii.startup()
-        if cfg.farming_enabled:
-            self.farm_task = asyncio.create_task(self.farmer.run_forever(), name="gretong-farm")
+        # Supervise the farmer even when farming is disabled so enabling it in
+        # config.json takes effect without restarting the gateway.
+        self.farm_task = asyncio.create_task(self.farmer.run_forever(), name="gretong-farm")
 
     async def on_cleanup(self, app: web.Application) -> None:
         self.farmer.stop()
@@ -614,9 +659,12 @@ class Gateway:
             self.farm_task.cancel()
             try:
                 await self.farm_task
-            except Exception:
+            except (asyncio.CancelledError, Exception):
                 pass
-        await self.iii.shutdown()
+        try:
+            await self.iii.shutdown()
+        except Exception:
+            pass
 
 
 GATEWAY_KEY = web.AppKey("gateway", Gateway)
@@ -639,6 +687,16 @@ def create_app(config: Config | None = None, iii_runtime: IiiRuntime | None = No
 async def _empty_iter() -> AsyncIterator[bytes]:
     if False:
         yield b""
+
+
+async def _close_stream(chunks: Any) -> None:
+    closer = getattr(chunks, "aclose", None)
+    if closer is None:
+        return
+    try:
+        await closer()
+    except Exception:
+        pass
 
 
 async def _sse(resp: web.StreamResponse, event: str, data: dict[str, Any]) -> None:

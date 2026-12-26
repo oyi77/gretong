@@ -23,6 +23,7 @@ import os
 import random
 import shutil
 import string
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,6 +37,7 @@ from .egress import BurnStore, Egress, Route, route_summary
 from .mailbox import MailboxError, MailboxNoMail, MailRouter, MailStore
 from .paths import ensure_home, home_dir, store_dir
 from .redact import mask_email
+from .storelock import exclusive
 from .upstream import probe_account
 from .vault import Account, Pool
 
@@ -75,22 +77,33 @@ class SlotStore:
         self.path = self.dir / "slots.json"
 
     def load(self) -> list[str]:
-        if self.path.exists():
-            try:
-                raw = json.loads(self.path.read_text(encoding="utf-8"))
-                if isinstance(raw, list) and raw:
-                    return [str(x) for x in raw]
-                if isinstance(raw, dict) and isinstance(raw.get("slots"), list) and raw["slots"]:
-                    return [str(x) for x in raw["slots"]]
-            except Exception:
-                pass
-        slots = [os.urandom(8).hex() for _ in range(4)]
-        self.save(slots)
-        return slots
+        with exclusive(self.path):
+            if self.path.exists():
+                try:
+                    raw = json.loads(self.path.read_text(encoding="utf-8"))
+                    if isinstance(raw, list) and raw:
+                        return [str(x) for x in raw]
+                    if isinstance(raw, dict) and isinstance(raw.get("slots"), list) and raw["slots"]:
+                        return [str(x) for x in raw["slots"]]
+                except Exception:
+                    pass
+            slots = [os.urandom(8).hex() for _ in range(4)]
+            self.save(slots)
+            return slots
 
     def save(self, slots: list[str]) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(slots, separators=(",", ":")), encoding="utf-8")
+        with exclusive(self.path):
+            fd, tmp = tempfile.mkstemp(prefix=".slots-", suffix=".json", dir=str(self.dir))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(slots, fh, separators=(",", ":"))
+                os.replace(tmp, self.path)
+            finally:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
 
 def _random_password(length: int = 18) -> str:
@@ -690,32 +703,41 @@ class Farmer:
             return ""
 
     # ------------------------------------------------------------ supervisor
+    async def _wait_stop(self, seconds: float) -> None:
+        try:
+            await asyncio.wait_for(self._stopped.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            pass
+
     async def run_forever(self) -> None:
         backoff = 5.0
+        idle_logged = False
         while not self._stopped.is_set():
-            self.config = Config.load()
-            if not self.config.farming_enabled:
-                _evt("evt-farm-idle", reason="farming_disabled")
-                try:
-                    await asyncio.wait_for(self._stopped.wait(), timeout=15)
-                except asyncio.TimeoutError:
-                    pass
-                continue
-            if self.healthy_count() >= self.target:
-                try:
-                    await asyncio.wait_for(self._stopped.wait(), timeout=30)
-                except asyncio.TimeoutError:
-                    pass
-                continue
             try:
+                self.config = Config.load()
+                if not self.config.farming_enabled:
+                    if not idle_logged:
+                        _evt("evt-farm-idle", reason="farming_disabled")
+                        idle_logged = True
+                    await self._wait_stop(15)
+                    continue
+                idle_logged = False
+                if self.healthy_count() >= self.target:
+                    await self._wait_stop(30)
+                    continue
                 result = await self.run_once()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                result = self._diag_fail("Unknown", f"{exc.__class__.__name__}: {exc}")
+                # A malformed config or unreadable vault must not kill the
+                # background farmer; log it and retry with backoff.
+                self._diag_fail("Unknown", f"{exc.__class__.__name__}: {exc}")
+                backoff = min(backoff * 2, 300.0)
+                await self._wait_stop(backoff)
+                continue
             if result.ok:
                 backoff = 5.0
-                await asyncio.sleep(2)
+                await self._wait_stop(2)
                 continue
             reason = result.reason.lower()
             wait_s = backoff
@@ -723,10 +745,7 @@ class Farmer:
                 wait_s = LIMIT_WAIT_S
             _evt("evt-farm-limit", wait_s=int(wait_s)) if "limit" in reason else None
             backoff = min(backoff * 2, 300.0)
-            try:
-                await asyncio.wait_for(self._stopped.wait(), timeout=wait_s)
-            except asyncio.TimeoutError:
-                pass
+            await self._wait_stop(wait_s)
 
     def summary(self) -> dict[str, Any]:
         stats = self.pool.stats()

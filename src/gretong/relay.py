@@ -47,6 +47,13 @@ from .iii import IiiCatalog, IiiConfig, IiiEngine, IiiError, IiiRuntime, classif
 from .paths import ensure_home, logs_dir
 
 MAX_BODY = 32 * 1024 * 1024
+# Bounded queue between the async chunk pump and the handler thread.  A slow
+# client applies backpressure all the way to the upstream HTTP session instead
+# of letting either queue grow without bound.
+STREAM_QUEUE_MAX = 64
+# Fallback SSE peek: refuse to buffer an unbounded first line/event.
+MAX_SSE_PEEK_BYTES = 512 * 1024
+SSE_PEEK_SECONDS = 30.0
 _FILE_LOGGER: logging.Logger | None = None
 
 
@@ -341,7 +348,13 @@ class RelayServer(ThreadingHTTPServer):
 
     def submit(self, coro: Any, timeout: float = 60.0) -> Any:
         future = asyncio.run_coroutine_threadsafe(coro, self.loop)
-        return future.result(timeout=timeout)
+        try:
+            return future.result(timeout=timeout)
+        except BaseException:
+            # Do not leave a timed-out completion/health coroutine running in
+            # the event loop holding work slots or upstream connections.
+            future.cancel()
+            raise
 
     def maybe_refresh(self) -> None:
         try:
@@ -367,6 +380,8 @@ class RelayServer(ThreadingHTTPServer):
 
 class RelayHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    # Bound idle keep-alive and slow/stalled client reads and writes.
+    timeout = 60.0
     server_version = f"gretong-iii-relay/{__version__}"
     server: RelayServer
 
@@ -403,10 +418,14 @@ class RelayHandler(BaseHTTPRequestHandler):
         if not token:
             return True
         raw = str(self.headers.get("Authorization") or "").strip()
-        supplied = raw[7:].strip() if raw.lower().startswith("bearer ") else ""
-        if not supplied:
-            supplied = str(self.headers.get("X-API-Key") or "").strip()
-        return bool(supplied) and hmac.compare_digest(supplied, token)
+        raw = raw[7:].strip() if raw.lower().startswith("bearer ") else ""
+        if not raw:
+            raw = str(self.headers.get("X-API-Key") or "").strip()
+        if not raw:
+            return False
+        # compare_digest raises TypeError for non-ASCII str; compare bytes so
+        # arbitrary header bytes simply fail authentication with a 401.
+        return hmac.compare_digest(raw.encode("utf-8", "surrogatepass"), token.encode("utf-8", "surrogatepass"))
 
     def _require_auth(self) -> bool:
         if self._authorized():
@@ -525,32 +544,61 @@ class RelayHandler(BaseHTTPRequestHandler):
                 "models": len(srv.runtime.catalog.models()),
                 "error": str(exc)[:300],
             }
+            self._json(503, payload)
+            return
         self._json(200, payload)
 
     # ----------------------------------------------------------------- POST
     def _read_body(self) -> bytes | None:
+        def fail(status: int, message: str) -> None:
+            # Unread body bytes would otherwise be parsed as the next request
+            # on this keep-alive connection.
+            self.close_connection = True
+            self._json(status, {"error": {"message": message, "type": "invalid_request_error"}})
+
         raw_length = self.headers.get("Content-Length")
+        if raw_length is not None:
+            try:
+                length = int(raw_length)
+            except ValueError:
+                fail(400, "invalid Content-Length")
+                return None
+            if length < 0:
+                fail(400, "invalid Content-Length")
+                return None
+            if length > MAX_BODY:
+                fail(413, "request body too large")
+                return None
+            if length == 0:
+                return b"{}"
+            try:
+                data = self.rfile.read(length)
+            except (TimeoutError, OSError):
+                fail(408, "request body timeout")
+                return None
+            if len(data) < length:
+                fail(400, "incomplete request body")
+                return None
+            return data
+        if str(self.headers.get("Transfer-Encoding", "")).lower() != "chunked":
+            return b"{}"
+        chunks: list[bytes] = []
+        total = 0
         try:
-            length = int(raw_length) if raw_length is not None else 0
-        except ValueError:
-            length = 0
-        if length > MAX_BODY:
-            self._json(413, {"error": {"message": "request body too large", "type": "invalid_request_error"}})
-            return None
-        if length > 0:
-            return self.rfile.read(length)
-        if str(self.headers.get("Transfer-Encoding", "")).lower() == "chunked":
-            chunks: list[bytes] = []
-            total = 0
             while True:
                 line = self.rfile.readline(65536).strip()
                 if not line:
-                    break
+                    fail(400, "malformed chunked request body")
+                    return None
                 size_text = line.split(b";", 1)[0]
                 try:
                     size = int(size_text, 16)
                 except ValueError:
-                    break
+                    fail(400, "malformed chunked request body")
+                    return None
+                if size < 0:
+                    fail(400, "malformed chunked request body")
+                    return None
                 if size == 0:
                     while True:
                         trailer = self.rfile.readline(65536)
@@ -559,12 +607,21 @@ class RelayHandler(BaseHTTPRequestHandler):
                     break
                 total += size
                 if total > MAX_BODY:
-                    self._json(413, {"error": {"message": "request body too large", "type": "invalid_request_error"}})
+                    fail(413, "request body too large")
                     return None
-                chunks.append(self.rfile.read(size))
-                self.rfile.read(2)
-            return b"".join(chunks)
-        return b"{}"
+                data = self.rfile.read(size)
+                if len(data) != size:
+                    fail(400, "incomplete request body")
+                    return None
+                crlf = self.rfile.read(2)
+                if crlf not in (b"\r\n", b"\n"):
+                    fail(400, "malformed chunked request body")
+                    return None
+                chunks.append(data)
+        except (TimeoutError, OSError):
+            fail(408, "request body timeout")
+            return None
+        return b"".join(chunks)
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlsplit(self.path).path.rstrip("/")
@@ -728,11 +785,38 @@ class RelayHandler(BaseHTTPRequestHandler):
                 # with HTTP 200, which must not shadow the next fallback/direct.
                 buffered = bytearray()
                 ok = False
+                peek_deadline = time.monotonic() + min(timeout, SSE_PEEK_SECONDS)
+
+                def peek_timeout(seconds: float) -> None:
+                    # urllib only exposes a per-read socket timeout; re-arm it
+                    # with the remaining peek budget so a stalled stream cannot
+                    # block for the full fallback timeout.
+                    try:
+                        sock = resp.fp.raw._sock
+                    except Exception:
+                        return
+                    try:
+                        sock.settimeout(max(0.05, seconds))
+                    except Exception:
+                        pass
+
                 while True:
-                    line = resp.readline()
+                    remaining = peek_deadline - time.monotonic()
+                    if remaining <= 0:
+                        log(f"  fallback failed model={model} stream error=peek timeout")
+                        break
+                    peek_timeout(remaining)
+                    try:
+                        line = resp.readline(65536)
+                    except OSError:
+                        log(f"  fallback failed model={model} stream error=peek timeout")
+                        break
                     if not line:
                         break
                     buffered.extend(line)
+                    if len(buffered) > MAX_SSE_PEEK_BYTES:
+                        log(f"  fallback failed model={model} stream error=peek too large")
+                        break
                     stripped = line.strip()
                     if not stripped or stripped.startswith(b":"):
                         continue
@@ -745,6 +829,11 @@ class RelayHandler(BaseHTTPRequestHandler):
                     try:
                         event = json.loads(data_line.decode("utf-8", "replace"))
                     except Exception:
+                        # A single unterminated/oversized line is not a valid
+                        # first event; keep peeking only while the byte budget
+                        # above allows it.
+                        if len(line) >= 65536 or not line.endswith(b"\n"):
+                            continue
                         ok = True
                         break
                     if isinstance(event, dict) and event.get("error") and not event.get("choices"):
@@ -752,7 +841,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                         break
                     ok = True
                     break
-                if not ok:
+                if not ok and len(buffered) <= MAX_SSE_PEEK_BYTES and time.monotonic() <= peek_deadline:
                     # A 200 with a plain JSON body (not SSE) is still usable.
                     try:
                         raw_text = bytes(buffered).decode("utf-8", "replace").strip()
@@ -764,6 +853,10 @@ class RelayHandler(BaseHTTPRequestHandler):
                     else:
                         log(f"  fallback failed model={model} stream error=empty or error event")
                         return False
+                elif not ok:
+                    return False
+                # Restore the normal per-read timeout for the rest of the stream.
+                peek_timeout(timeout)
                 self.send_response(200)
                 ctype = resp.headers.get("Content-Type") or "text/event-stream; charset=utf-8"
                 self.send_header("Content-Type", ctype)
@@ -850,46 +943,120 @@ class RelayHandler(BaseHTTPRequestHandler):
         if chunks is None:
             raise IiiError("stream produced no chunks")
 
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
-        self.send_header("X-Accel-Buffering", "no")
-        self.end_headers()
-        self.close_connection = True
-
-        items: "queue.Queue[tuple[str, Any]]" = queue.Queue()
-
-        async def pump() -> None:
-            try:
-                async for chunk in chunks:
-                    items.put(("chunk", chunk))
-                items.put(("done", None))
-            except Exception as exc:  # pragma: no cover - defensive
-                items.put(("error", str(exc)))
-
-        future = asyncio.run_coroutine_threadsafe(pump(), self.server.loop)
+        future: "Any" = None
         sent = 0
+        failed = False
+        stop = threading.Event()
+        pump_closed = threading.Event()
         try:
-            while True:
-                kind, value = items.get()
-                if kind == "chunk":
-                    if value:
-                        self.wfile.write(value)
-                        self.wfile.flush()
-                        sent += len(value)
-                elif kind == "done":
-                    break
-                else:
-                    log(f"  stream error model={model_id}: {str(value)[:160]}")
-                    break
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.send_header("X-Accel-Buffering", "no")
+            self.end_headers()
+            self.close_connection = True
+
+            items: "queue.Queue[tuple[str, Any]]" = queue.Queue(maxsize=STREAM_QUEUE_MAX)
+
+            async def put_item(item: tuple[str, Any]) -> bool:
+                # Non-blocking bounded put: never sleep the shared event loop.
+                while not stop.is_set():
+                    try:
+                        items.put_nowait(item)
+                        return True
+                    except queue.Full:
+                        await asyncio.sleep(0.05)
+                return False
+
+            async def pump() -> None:
+                error: str | None = None
+                try:
+                    async for chunk in chunks:
+                        if stop.is_set():
+                            break
+                        if not await put_item(("chunk", chunk)):
+                            break
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # pragma: no cover - defensive
+                    error = str(exc)
+                finally:
+                    closer = getattr(chunks, "aclose", None)
+                    if closer is not None:
+                        try:
+                            await closer()
+                        except Exception:
+                            pass
+                    pump_closed.set()
+                    if not stop.is_set():
+                        await put_item(("error", error) if error else ("done", None))
+
+            future = asyncio.run_coroutine_threadsafe(pump(), self.server.loop)
+            try:
+                while True:
+                    try:
+                        kind, value = items.get(timeout=0.25)
+                    except queue.Empty:
+                        # The pump enqueues its terminal marker before its
+                        # future completes, so done+empty means all is drained.
+                        if future.done() and items.empty():
+                            break
+                        continue
+                    if kind == "chunk":
+                        if value:
+                            self.wfile.write(value)
+                            self.wfile.flush()
+                            sent += len(value)
+                    elif kind == "done":
+                        break
+                    else:
+                        failed = True
+                        log(f"  stream error model={model_id}: {str(value)[:160]}")
+                        # Tell the client the stream failed instead of ending
+                        # cleanly as if the answer were complete.
+                        error_chunk = {
+                            "error": {
+                                "message": str(value)[:300] or "upstream stream failed",
+                                "type": "upstream_error",
+                                "code": "RELAY_STREAM_FAILED",
+                            }
+                        }
+                        try:
+                            self.wfile.write(b"data: " + _compact(error_chunk) + b"\n\n")
+                            self.wfile.flush()
+                        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError, OSError):
+                            pass
+                        break
+            finally:
+                stop.set()
+                if future is not None and not future.done():
+                    future.cancel()
         except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
-            future.cancel()
             raise
         finally:
-            if not future.done():
+            stop.set()
+            if future is not None and not future.done():
                 future.cancel()
-        log(f"  ok model={model_id} stream=True took={round(time.time() - started, 2)}s bytes={sent}")
+            if future is not None:
+                try:
+                    future.result(timeout=4.0)
+                except Exception:
+                    pass
+            if not pump_closed.is_set():
+                # Headers failed before the pump started, or the pump was
+                # cancelled before its first step: its ``finally`` never ran,
+                # so close the upstream chunk iterator from this thread.
+                closer = getattr(chunks, "aclose", None)
+                if closer is not None:
+                    try:
+                        asyncio.run_coroutine_threadsafe(closer(), self.server.loop).result(timeout=2.0)
+                    except Exception:
+                        pass
+        log(
+            f"  {'failed' if failed else 'ok'} model={model_id} stream=True "
+            f"took={round(time.time() - started, 2)}s bytes={sent}"
+        )
 
 
 # -------------------------------------------------------- 9Router DB sync
@@ -961,8 +1128,13 @@ def sync_nine_router_combo(
     con = sqlite3.connect(str(db_path), timeout=15)
     con.execute("PRAGMA busy_timeout=15000")
     try:
+        # Read everything *inside* the write transaction: rows loaded before
+        # BEGIN IMMEDIATE could be stale and their full JSON blobs would
+        # overwrite concurrent edits made by the 9Router app.
+        con.execute("BEGIN" if dry_run else "BEGIN IMMEDIATE")
         row = con.execute("SELECT id, models FROM combos WHERE name=?", (combo_name,)).fetchone()
         if not row:
+            con.rollback()
             raise ValueError(f"combo {combo_name!r} not found in {db_path}")
         try:
             old = json.loads(row[1])
@@ -997,20 +1169,28 @@ def sync_nine_router_combo(
             "changed": combo_changed or bool(conn_updates),
         }
         if dry_run or not result["changed"]:
+            con.rollback()
             return result
         backup = Path(f"{db_path}.bak-{time.strftime('%Y%m%d-%H%M%S')}")
         suffix = 1
         while backup.exists():
             backup = Path(f"{db_path}.bak-{time.strftime('%Y%m%d-%H%M%S')}-{suffix}")
             suffix += 1
-        bcon = sqlite3.connect(str(backup))
+        # SQLite's backup API deadlocks if the source connection has an open
+        # write transaction, so snapshot through a separate read-only
+        # connection.  BEGIN IMMEDIATE still blocks other writers, giving a
+        # consistent pre-change backup before any UPDATE runs.
+        src = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=15)
         try:
-            con.backup(bcon)
+            bcon = sqlite3.connect(str(backup))
+            try:
+                src.backup(bcon)
+            finally:
+                bcon.close()
         finally:
-            bcon.close()
+            src.close()
         result["backup"] = str(backup)
         try:
-            con.execute("BEGIN IMMEDIATE")
             if combo_changed:
                 con.execute(
                     "UPDATE combos SET models=?, updatedAt=? WHERE id=?",
@@ -1026,6 +1206,12 @@ def sync_nine_router_combo(
             con.rollback()
             raise
         return result
+    except Exception:
+        try:
+            con.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         con.close()
 

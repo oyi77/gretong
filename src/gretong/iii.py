@@ -58,6 +58,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 from . import __version__
 from .paths import ensure_home, home_dir, store_dir, warp_dir
+from .storelock import exclusive
 
 USER_AGENT = f"gretong/{__version__}"
 
@@ -2178,6 +2179,72 @@ def _parse_direct_json_response(raw: bytes, status: int) -> tuple[dict[str, Any]
     return data, ""
 
 
+def _read_http_response_body(
+    conn: Any, resp: Any, deadline: float, limit: int | None = None,
+) -> bytes:
+    """Read a response body while enforcing a *total* wall-clock deadline.
+
+    ``http.client`` socket timeouts apply per recv(), so a server trickling one
+    byte at a time could keep a worker thread alive far beyond ``timeout_s``.
+    Re-arming the socket timeout and checking the monotonic deadline around
+    every bounded read closes that hole.
+    """
+    parts: list[bytes] = []
+    total = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("upstream response exceeded the total deadline")
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.settimeout(max(0.05, remaining))
+            except Exception:
+                pass
+        want = 65536
+        if limit is not None:
+            want = min(want, max(1, limit - total))
+        # ``read1`` returns after at most one underlying recv, so the deadline
+        # is re-checked between reads even for chunked/trickling responses.
+        reader = getattr(resp, "read1", None) or resp.read
+        chunk = reader(want)
+        if not chunk:
+            break
+        parts.append(chunk)
+        total += len(chunk)
+        if limit is not None and total >= limit:
+            break
+    return b"".join(parts)
+
+
+def _read_sse_line(stream: Any, max_bytes: int = 1024 * 1024) -> bytes:
+    """Read one newline-terminated line, discarding oversized lines.
+
+    A hostile or broken upstream cannot make the worker thread buffer an
+    unbounded line.  An oversized line is dropped up to its newline and
+    reported as an SSE comment so callers keep reading.
+    """
+    parts: list[bytes] = []
+    total = 0
+    while True:
+        chunk = stream.readline(65536)
+        if not chunk:
+            return b"".join(parts)
+        total += len(chunk)
+        if total > max_bytes:
+            if chunk.endswith(b"\n"):
+                return b": oversized line\n"
+            # Drain the rest of this oversized line without buffering it.
+            while True:
+                more = stream.readline(65536)
+                if not more or more.endswith(b"\n"):
+                    break
+            return b": oversized line\n"
+        parts.append(chunk)
+        if chunk.endswith(b"\n"):
+            return b"".join(parts)
+
+
 def _direct_post_json_sync(
     cfg: IiiConfig, body_bytes: bytes, proxy: str | None, identity: int = 0,
 ) -> tuple[dict[str, Any] | None, str]:
@@ -2185,17 +2252,30 @@ def _direct_post_json_sync(
     if exe is not None:
         return _direct_post_json_curl(cfg, exe, body_bytes, proxy, identity)
     conn: Any = None
+    timeout = max(1.0, float(cfg.timeout_s))
+    deadline = time.monotonic() + timeout
     try:
-        conn, target, extra_headers = _direct_connection(direct_chat_url(cfg), proxy, float(cfg.timeout_s))
+        conn, target, extra_headers = _direct_connection(direct_chat_url(cfg), proxy, timeout)
         headers = _direct_headers(cfg, stream=False, identity=identity)
         headers.update(extra_headers)
         conn.request("POST", target, body=body_bytes, headers=headers)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("upstream response exceeded the total deadline")
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.settimeout(remaining)
+            except Exception:
+                pass
         resp = conn.getresponse()
         status = int(getattr(resp, "status", 200) or 200)
         if status < 200 or status >= 300:
-            raw = resp.read(MAX_ERROR_BODY)
+            raw = _read_http_response_body(conn, resp, deadline, limit=MAX_ERROR_BODY)
             return None, _http_error_text(status, resp.headers, raw)
-        raw = resp.read()
+        raw = _read_http_response_body(conn, resp, deadline)
+    except (TimeoutError, socket.timeout):
+        return None, f"timeout after {cfg.timeout_s}s"
     except Exception as err:
         return None, f"{err.__class__.__name__}: {str(err)[:250]}"
     finally:
@@ -2220,6 +2300,50 @@ def _direct_message_text(data: dict[str, Any] | None) -> str:
 
 def _sse_json(payload: dict[str, Any]) -> bytes:
     return ("data: " + json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n\n").encode("utf-8")
+
+
+class _CleanupStream:
+    """Async chunk iterator whose cleanup always runs on ``aclose``.
+
+    ``aclose`` on a never-started async generator does not execute its
+    ``finally`` block, so semaphores, stats and upstream sessions owned by a
+    stream are released through an explicit callback instead.
+    """
+
+    def __init__(
+        self, gen: AsyncIterator[bytes], cleanup: Callable[[], Awaitable[Any]],
+    ) -> None:
+        self._gen = gen
+        self._cleanup = cleanup
+        self._closed = False
+
+    def __aiter__(self) -> "_CleanupStream":
+        return self
+
+    async def __anext__(self) -> bytes:
+        if self._closed:
+            raise StopAsyncIteration
+        try:
+            return await self._gen.__anext__()
+        except StopAsyncIteration:
+            await self.aclose()
+            raise
+        except BaseException:
+            await self.aclose()
+            raise
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            await self._gen.aclose()
+        except Exception:
+            pass
+        try:
+            await self._cleanup()
+        except Exception:
+            pass
 
 
 def _is_client_error_text(text: str) -> bool:
@@ -2301,8 +2425,15 @@ def _rotate_argv(script: Path, port: int) -> list[str]:
     return [str(script), str(port)]
 
 
+_DIRECT_STREAM_QUEUE_MAX = 64
+
+
 class _DirectStreamSession:
-    """One HTTPS attempt read on a worker thread, exposed as an asyncio queue."""
+    """One HTTPS attempt read on a worker thread, exposed as an asyncio queue.
+
+    The queue is bounded: the worker thread blocks on a semaphore when the
+    consumer is behind, so a fast upstream cannot grow memory without bound.
+    """
 
     def __init__(
         self, cfg: IiiConfig, body_bytes: bytes, proxy: str | None, identity: int = 0,
@@ -2311,7 +2442,8 @@ class _DirectStreamSession:
         self.body_bytes = body_bytes
         self.proxy = proxy
         self.identity = identity
-        self.q: asyncio.Queue = asyncio.Queue()
+        self.q: asyncio.Queue = asyncio.Queue(maxsize=_DIRECT_STREAM_QUEUE_MAX)
+        self._slots = threading.BoundedSemaphore(_DIRECT_STREAM_QUEUE_MAX)
         self.resp: Any = None
         self.conn: Any = None
         self.proc: subprocess.Popen[bytes] | None = None
@@ -2322,10 +2454,32 @@ class _DirectStreamSession:
     def start(self) -> None:
         self.task = asyncio.create_task(asyncio.to_thread(self._run))
 
-    def _put(self, kind: str, value: Any = None) -> None:
+    def _enqueue(self, item: tuple[str, Any]) -> None:
         try:
-            self.loop.call_soon_threadsafe(self.q.put_nowait, (kind, value))
-        except Exception:
+            self.q.put_nowait(item)
+        except asyncio.QueueFull:
+            self._slots.release()
+
+    def _put(self, kind: str, value: Any = None) -> None:
+        # Called from the worker thread: wait for room so the SSE consumer
+        # applies backpressure to the upstream socket/process.
+        while not self.closed:
+            if not self._slots.acquire(timeout=0.25):
+                continue
+            if self.closed:
+                self._slots.release()
+                return
+            try:
+                self.loop.call_soon_threadsafe(self._enqueue, (kind, value))
+            except Exception:
+                self._slots.release()
+            return
+
+    def release_item(self) -> None:
+        """Consumer took one queue item: hand its slot back to the worker."""
+        try:
+            self._slots.release()
+        except ValueError:
             pass
 
     @staticmethod
@@ -2398,7 +2552,7 @@ class _DirectStreamSession:
                 return
             self._put("open", status)
             while not self.closed:
-                raw = proc.stdout.readline()
+                raw = _read_sse_line(proc.stdout)
                 if not raw:
                     break
                 self._put("line", raw)
@@ -2463,7 +2617,7 @@ class _DirectStreamSession:
             self.resp = resp
             self._put("open", status)
             while not self.closed:
-                raw = resp.readline()
+                raw = _read_sse_line(resp)
                 if not raw:
                     break
                 self._put("line", raw)
@@ -2752,20 +2906,15 @@ class IiiEngine:
     def _state_path(self) -> Path:
         return store_dir() / "iii-cooldowns.json"
 
-    def _ensure_state(self, cfg: IiiConfig) -> None:
-        if self._state_loaded:
-            return
-        self._state_loaded = True
-        if not cfg.persist_state:
-            return
+    def _read_state_file(self) -> dict[str, tuple[float, str, bool]]:
         try:
             data = json.loads(self._state_path().read_text(encoding="utf-8"))
         except Exception:
-            return
+            return {}
         items = data.get("cooldowns") if isinstance(data, dict) and isinstance(data.get("cooldowns"), dict) else data
         if not isinstance(items, dict):
-            return
-        now = time.time()
+            return {}
+        out: dict[str, tuple[float, str, bool]] = {}
         for key, item in items.items():
             if not isinstance(item, dict):
                 continue
@@ -2773,35 +2922,86 @@ class IiiEngine:
                 until = float(item.get("until") or 0)
             except (TypeError, ValueError):
                 continue
-            if until > now and until > self._cooldowns.get(str(key), 0.0):
-                self._cooldowns[str(key)] = until
-                self._cooldown_reasons[str(key)] = str(item.get("reason") or "")[:200]
-                self._cooldown_limit[str(key)] = bool(item.get("limit"))
+            if until > 0:
+                out[str(key)] = (
+                    until,
+                    str(item.get("reason") or "")[:200],
+                    bool(item.get("limit")),
+                )
+        return out
 
-    def _save_state(self, cfg: IiiConfig) -> None:
+    def _merge_state(self, cfg: IiiConfig) -> None:
+        """Refresh in-memory cooldowns with entries written by other processes."""
+        self._ensure_state(cfg)
         if not cfg.persist_state:
             return
         now = time.time()
-        for key in [k for k, until in self._cooldowns.items() if until <= now]:
-            self._cooldowns.pop(key, None)
-            self._cooldown_reasons.pop(key, None)
-            self._cooldown_limit.pop(key, None)
-        active = {
-            key: {
-                "until": round(until, 3),
-                "reason": self._cooldown_reasons.get(key, ""),
-                "limit": bool(self._cooldown_limit.get(key)),
-            }
-            for key, until in self._cooldowns.items()
-        }
+        for key, (until, reason, limit) in self._read_state_file().items():
+            if until > now and until > self._cooldowns.get(key, 0.0):
+                self._cooldowns[key] = until
+                self._cooldown_reasons[key] = reason
+                self._cooldown_limit[key] = limit
+
+    def _ensure_state(self, cfg: IiiConfig) -> None:
+        if self._state_loaded:
+            return
+        self._state_loaded = True
+        if not cfg.persist_state:
+            return
+        now = time.time()
+        for key, (until, reason, limit) in self._read_state_file().items():
+            if until > now and until > self._cooldowns.get(key, 0.0):
+                self._cooldowns[key] = until
+                self._cooldown_reasons[key] = reason
+                self._cooldown_limit[key] = limit
+
+    def _save_state(self, cfg: IiiConfig, *, drop: set[str] | None = None) -> None:
+        if not cfg.persist_state:
+            return
+        now = time.time()
+        drop = drop or set()
         path = self._state_path()
         tmp = ""
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(prefix=".iii-cd-", suffix=".json", dir=str(path.parent))
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump({"cooldowns": active}, fh, separators=(",", ":"), ensure_ascii=False)
-            os.replace(tmp, path)
+            with exclusive(path):
+                # Merge on-disk entries (possibly written by the gateway while
+                # this relay ran, or vice versa) so a save never clobbers a
+                # cooldown another process recorded for a different route.
+                merged: dict[str, tuple[float, str, bool]] = {}
+                local = {
+                    key: (until, self._cooldown_reasons.get(key, ""), bool(self._cooldown_limit.get(key)))
+                    for key, until in self._cooldowns.items()
+                }
+                for source in (self._read_state_file(), local):
+                    for key, (until, reason, limit) in source.items():
+                        if key in drop or until <= now:
+                            continue
+                        current = merged.get(key)
+                        if current is None or until > current[0]:
+                            merged[key] = (until, reason, limit)
+                for key in list(self._cooldowns):
+                    if key in drop or self._cooldowns[key] <= now:
+                        self._cooldowns.pop(key, None)
+                        self._cooldown_reasons.pop(key, None)
+                        self._cooldown_limit.pop(key, None)
+                for key, (until, reason, limit) in merged.items():
+                    if until > self._cooldowns.get(key, 0.0):
+                        self._cooldowns[key] = until
+                        self._cooldown_reasons[key] = reason
+                        self._cooldown_limit[key] = limit
+                active = {
+                    key: {
+                        "until": round(until, 3),
+                        "reason": reason,
+                        "limit": limit,
+                    }
+                    for key, (until, reason, limit) in merged.items()
+                }
+                fd, tmp = tempfile.mkstemp(prefix=".iii-cd-", suffix=".json", dir=str(path.parent))
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump({"cooldowns": active}, fh, separators=(",", ":"), ensure_ascii=False)
+                os.replace(tmp, path)
         except Exception:
             if tmp:
                 try:
@@ -2844,7 +3044,7 @@ class IiiEngine:
         return exits[start:] + exits[:start]
 
     def route_plan(self, cfg: IiiConfig, skip: set[str] | None = None) -> list[str | None]:
-        self._ensure_state(cfg)
+        self._merge_state(cfg)
         now = time.time()
         skip = skip or set()
         proxies: list[str] = []
@@ -2933,7 +3133,9 @@ class IiiEngine:
         self._cooldown_reasons.pop(key, None)
         self._cooldown_limit.pop(key, None)
         if had and cfg is not None:
-            self._save_state(cfg)
+            # ``drop`` removes the cooldown from the shared file as well, even
+            # if another process wrote it while this request was in flight.
+            self._save_state(cfg, drop={key})
 
     def _rotation_target(self, cfg: IiiConfig, proxy: str | None) -> tuple[Path, int] | None:
         """Return ``(script, port)`` when ``proxy`` can be rotated on a 429."""
@@ -3296,67 +3498,70 @@ class IiiEngine:
     ) -> IiiCompletion:
         errors: list[str] = []
         client_error = ""
-        try:
-            sem = await self._acquire_slot(cfg)
-        except IiiError:
-            self.stats["failed"] += 1
-            raise
-        self.stats["active"] += 1
-        try:
-            window = max(0.0, float(cfg.limit_retry_window_s or 0.0))
-            deadline = time.monotonic() + window
-            current_plan: list[str | None] = list(plan)
-            while current_plan:
-                round_errors: list[str] = []
-                queue: list[str | None] = list(current_plan)
-                rotations_left = max(0, int(cfg.rotate_max_per_request if cfg.rotate_max_per_request is not None else 2))
-                index = 0
-                while index < len(queue):
-                    proxy = queue[index]
-                    index += 1
-                    self.stats["attempts"] += 1
+        window = max(0.0, float(cfg.limit_retry_window_s or 0.0))
+        deadline = time.monotonic() + window
+        current_plan: list[str | None] = list(plan)
+        while current_plan:
+            round_errors: list[str] = []
+            queue: list[str | None] = list(current_plan)
+            rotations_left = max(0, int(cfg.rotate_max_per_request if cfg.rotate_max_per_request is not None else 2))
+            index = 0
+            while index < len(queue):
+                proxy = queue[index]
+                index += 1
+                # Only the actual network attempt holds a work slot.  Queue
+                # waits, limit-retry sleeps and route rotations do not, so a
+                # backed-off request cannot starve healthy traffic.
+                try:
+                    sem = await self._acquire_slot(cfg)
+                except IiiError:
+                    self.stats["failed"] += 1
+                    raise
+                self.stats["attempts"] += 1
+                self.stats["active"] += 1
+                try:
                     data, error = await self._direct_attempt_json(cfg, model_id, payload, proxy)
-                    if data is not None:
-                        self._mark_success(proxy, cfg)
-                        self.stats["ok"] += 1
-                        data = dict(data)
-                        data["model"] = public_model
-                        if "id" not in data:
-                            data["id"] = "chatcmpl-" + uuid.uuid4().hex[:24]
-                        if "object" not in data:
-                            data["object"] = "chat.completion"
-                        return IiiCompletion(stream=False, data=data, model=public_model)
-                    if _is_client_error_text(error):
-                        client_error = error
-                        errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error)}")
-                        break
-                    retry_after = _limit_wait(error, cfg.limit_cooldown_s)
-                    self._mark_failure(cfg, proxy, error, retry_after=retry_after)
+                finally:
+                    self.stats["active"] -= 1
+                    sem.release()
+                if data is not None:
+                    self._mark_success(proxy, cfg)
+                    self.stats["ok"] += 1
+                    data = dict(data)
+                    data["model"] = public_model
+                    if "id" not in data:
+                        data["id"] = "chatcmpl-" + uuid.uuid4().hex[:24]
+                    if "object" not in data:
+                        data["object"] = "chat.completion"
+                    return IiiCompletion(stream=False, data=data, model=public_model)
+                if _is_client_error_text(error):
+                    client_error = error
                     errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error)}")
-                    round_errors.append(error)
-                    if (
-                        proxy is not None and rotations_left > 0
-                        and (retry_after is not None or _is_rotation_transport_error(error))
-                        and self._rotation_target(cfg, proxy) is not None
-                    ):
-                        rotations_left -= 1
-                        rotated = await self._maybe_rotate(cfg, proxy)
-                        if rotated:
-                            # Fresh egress or a new local WARP port: retry now.
-                            queue.insert(index, rotated)
-                if client_error:
                     break
-                if not round_errors or not all(_is_limit_error_text(err) for err in round_errors):
-                    break
-                if window <= 0 or time.monotonic() >= deadline:
-                    break
-                next_plan = await self._next_limit_retry_plan(cfg, deadline)
-                if not next_plan:
-                    break
-                current_plan = list(next_plan)
-        finally:
-            self.stats["active"] -= 1
-            sem.release()
+                retry_after = _limit_wait(error, cfg.limit_cooldown_s)
+                self._mark_failure(cfg, proxy, error, retry_after=retry_after)
+                errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error)}")
+                round_errors.append(error)
+                if (
+                    proxy is not None and rotations_left > 0
+                    and (retry_after is not None or _is_rotation_transport_error(error))
+                    and self._rotation_target(cfg, proxy) is not None
+                ):
+                    rotations_left -= 1
+                    rotated = await self._maybe_rotate(cfg, proxy)
+                    if rotated:
+                        # Fresh egress or a new local WARP port: retry now.
+                        queue.insert(index, rotated)
+            if client_error:
+                break
+            if not round_errors or not all(_is_limit_error_text(err) for err in round_errors):
+                break
+            if window <= 0 or time.monotonic() >= deadline:
+                break
+            next_plan = await self._next_limit_retry_plan(cfg, deadline)
+            if not next_plan:
+                break
+            current_plan = list(next_plan)
         self.stats["failed"] += 1
         if client_error:
             raise IiiError(client_error)
@@ -3378,6 +3583,7 @@ class IiiEngine:
             except asyncio.TimeoutError:
                 yield ("error", f"timeout after {cfg.timeout_s}s")
                 return
+            session.release_item()
             if kind in ("http_error", "exc"):
                 yield ("error", str(value or "upstream stream failed"))
                 return
@@ -3424,34 +3630,37 @@ class IiiEngine:
     ) -> IiiCompletion:
         errors: list[str] = []
         client_error = ""
-        try:
-            sem = await self._acquire_slot(cfg)
-        except IiiError:
-            self.stats["failed"] += 1
-            raise
-        handed_off = False
-        try:
-            window = max(0.0, float(cfg.limit_retry_window_s or 0.0))
-            deadline = time.monotonic() + window
-            current_plan: list[str | None] = list(plan)
-            while current_plan:
-                round_errors: list[str] = []
-                queue: list[str | None] = list(current_plan)
-                rotations_left = max(0, int(cfg.rotate_max_per_request if cfg.rotate_max_per_request is not None else 2))
-                index = 0
-                while index < len(queue):
-                    proxy = queue[index]
-                    index += 1
-                    self.stats["attempts"] += 1
-                    body = _direct_body(payload, model_id, stream=True)
-                    body_bytes = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-                    session = _DirectStreamSession(cfg, body_bytes, proxy, self._next_identity())
-                    gen: AsyncIterator[tuple[str, Any]] | None = None
-                    first_chunk: dict[str, Any] | None = None
-                    error = ""
+        window = max(0.0, float(cfg.limit_retry_window_s or 0.0))
+        deadline = time.monotonic() + window
+        current_plan: list[str | None] = list(plan)
+        while current_plan:
+            round_errors: list[str] = []
+            queue: list[str | None] = list(current_plan)
+            rotations_left = max(0, int(cfg.rotate_max_per_request if cfg.rotate_max_per_request is not None else 2))
+            index = 0
+            while index < len(queue):
+                proxy = queue[index]
+                index += 1
+                # A work slot is held only for the in-flight upstream attempt
+                # (and, once committed, for the lifetime of the returned SSE
+                # stream), never across limit retries or route rotations.
+                try:
+                    sem = await self._acquire_slot(cfg)
+                except IiiError:
+                    self.stats["failed"] += 1
+                    raise
+                self.stats["attempts"] += 1
+                self.stats["active"] += 1
+                body = _direct_body(payload, model_id, stream=True)
+                body_bytes = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                session = _DirectStreamSession(cfg, body_bytes, proxy, self._next_identity())
+                gen: AsyncIterator[tuple[str, Any]] | None = None
+                first_chunk: dict[str, Any] | None = None
+                error = ""
+                try:
+                    session.start()
+                    gen = self._direct_stream_events(cfg, session, public_model)
                     try:
-                        session.start()
-                        gen = self._direct_stream_events(cfg, session, public_model)
                         async for kind, value in gen:
                             if kind == "chunk":
                                 first_chunk = value
@@ -3464,97 +3673,116 @@ class IiiEngine:
                                 break
                     except Exception as exc:
                         error = error or f"{exc.__class__.__name__}: {exc}"
-                    except BaseException:
-                        if gen is not None:
-                            try:
-                                await gen.aclose()
-                            except Exception:
-                                pass
-                        await session.aclose()
-                        raise
-                    if first_chunk is None:
-                        if gen is not None:
-                            try:
-                                await gen.aclose()
-                            except Exception:
-                                pass
-                        await session.aclose()
-                        if _is_client_error_text(error):
-                            client_error = error
-                            errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error)}")
-                            break
-                        retry_after = _limit_wait(error, cfg.limit_cooldown_s)
-                        self._mark_failure(
-                            cfg, proxy, error or "empty answer", retry_after=retry_after,
-                        )
-                        errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error or 'empty answer')}")
-                        round_errors.append(error or "empty answer")
-                        if (
-                            proxy is not None and rotations_left > 0
-                            and (retry_after is not None or _is_rotation_transport_error(error))
-                            and self._rotation_target(cfg, proxy) is not None
-                        ):
-                            rotations_left -= 1
-                            rotated = await self._maybe_rotate(cfg, proxy)
-                            if rotated:
-                                queue.insert(index, rotated)
-                        continue
-                    # First upstream chunk arrived: commit to this route and stream.
-                    self._mark_success(proxy, cfg)
-                    self.stats["ok"] += 1
-                    self.stats["active"] += 1
-                    assert gen is not None
-                    chunk0 = first_chunk
-                    stream_gen = gen
-                    stream_session = session
-
-                    async def sse() -> AsyncIterator[bytes]:
+                except BaseException:
+                    # Cancellation (or an unexpected failure) before hand-off:
+                    # always stop the worker and return the slot.
+                    if gen is not None:
                         try:
-                            yield _sse_json(chunk0)
-                            stream_error = ""
-                            async for kind, value in stream_gen:
-                                if kind == "chunk" and isinstance(value, dict):
-                                    yield _sse_json(value)
-                                elif kind == "error":
-                                    stream_error = str(value)
-                                elif kind == "done":
-                                    break
-                            if stream_error:
-                                yield _sse_json({
-                                    "error": {
-                                        "type": "upstream_unavailable",
-                                        "code": "III_STREAM_FAILED",
-                                        "message": stream_error,
-                                    }
-                                })
-                            else:
-                                yield b"data: [DONE]\n\n"
-                        finally:
+                            await gen.aclose()
+                        except Exception:
+                            pass
+                    try:
+                        await session.aclose()
+                    except Exception:
+                        pass
+                    self.stats["active"] -= 1
+                    sem.release()
+                    raise
+                if first_chunk is None:
+                    try:
+                        if gen is not None:
                             try:
-                                await stream_gen.aclose()
+                                await gen.aclose()
                             except Exception:
                                 pass
-                            await stream_session.aclose()
-                            self.stats["active"] -= 1
-                            sem.release()
+                        await session.aclose()
+                    finally:
+                        self.stats["active"] -= 1
+                        sem.release()
+                    if _is_client_error_text(error):
+                        client_error = error
+                        errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error)}")
+                        break
+                    retry_after = _limit_wait(error, cfg.limit_cooldown_s)
+                    self._mark_failure(
+                        cfg, proxy, error or "empty answer", retry_after=retry_after,
+                    )
+                    errors.append(f"{proxy or 'direct'}: {_strip_error_meta(error or 'empty answer')}")
+                    round_errors.append(error or "empty answer")
+                    if (
+                        proxy is not None and rotations_left > 0
+                        and (retry_after is not None or _is_rotation_transport_error(error))
+                        and self._rotation_target(cfg, proxy) is not None
+                    ):
+                        rotations_left -= 1
+                        rotated = await self._maybe_rotate(cfg, proxy)
+                        if rotated:
+                            queue.insert(index, rotated)
+                    continue
+                # First upstream chunk arrived: commit to this route and stream.
+                # The slot acquired above stays held until the SSE stream ends.
+                self._mark_success(proxy, cfg)
+                self.stats["ok"] += 1
+                assert gen is not None
+                chunk0 = first_chunk
+                stream_gen = gen
+                stream_session = session
+                released = {"done": False}
 
-                    handed_off = True
-                    return IiiCompletion(stream=True, chunks=sse(), model=public_model)
-                if client_error:
-                    break
-                if not round_errors or not all(_is_limit_error_text(err) for err in round_errors):
-                    break
-                if window <= 0 or time.monotonic() >= deadline:
-                    break
-                next_plan = await self._next_limit_retry_plan(cfg, deadline)
-                if not next_plan:
-                    break
-                current_plan = list(next_plan)
-        except BaseException:
-            if not handed_off:
-                sem.release()
-            raise
-        sem.release()
+                async def release_direct() -> None:
+                    if released["done"]:
+                        return
+                    released["done"] = True
+                    try:
+                        await stream_gen.aclose()
+                    except Exception:
+                        pass
+                    try:
+                        await stream_session.aclose()
+                    except Exception:
+                        pass
+                    self.stats["active"] -= 1
+                    sem.release()
+
+                async def sse() -> AsyncIterator[bytes]:
+                    try:
+                        yield _sse_json(chunk0)
+                        stream_error = ""
+                        async for kind, value in stream_gen:
+                            if kind == "chunk" and isinstance(value, dict):
+                                yield _sse_json(value)
+                            elif kind == "error":
+                                stream_error = str(value)
+                            elif kind == "done":
+                                break
+                        if stream_error:
+                            yield _sse_json({
+                                "error": {
+                                    "type": "upstream_unavailable",
+                                    "code": "III_STREAM_FAILED",
+                                    "message": stream_error,
+                                }
+                            })
+                        else:
+                            yield b"data: [DONE]\n\n"
+                    finally:
+                        await release_direct()
+
+                return IiiCompletion(
+                    stream=True,
+                    chunks=_CleanupStream(sse(), release_direct),
+                    model=public_model,
+                )
+            if client_error:
+                break
+            if not round_errors or not all(_is_limit_error_text(err) for err in round_errors):
+                break
+            if window <= 0 or time.monotonic() >= deadline:
+                break
+            next_plan = await self._next_limit_retry_plan(cfg, deadline)
+            if not next_plan:
+                break
+            current_plan = list(next_plan)
         self.stats["failed"] += 1
         if client_error:
             raise IiiError(client_error)
@@ -3665,6 +3893,21 @@ class IiiEngine:
                     }
                     return f"data: {json.dumps(obj, separators=(',', ':'), ensure_ascii=False)}\n\n".encode("utf-8")
 
+                released = {"done": False}
+
+                async def release_stream() -> None:
+                    if released["done"]:
+                        return
+                    released["done"] = True
+                    try:
+                        await gen.aclose()
+                    except Exception:
+                        pass
+                    self.stats["active"] -= 1
+                    sem.release()
+                    if cleanup is not None:
+                        cleanup()
+
                 async def sse() -> AsyncIterator[bytes]:
                     finish_reason = "stop"
                     try:
@@ -3689,17 +3932,14 @@ class IiiEngine:
                             yield chunk({}, finish_reason)
                             yield b"data: [DONE]\n\n"
                     finally:
-                        try:
-                            await gen.aclose()
-                        except Exception:
-                            pass
-                        self.stats["active"] -= 1
-                        sem.release()
-                        if cleanup is not None:
-                            cleanup()
+                        await release_stream()
 
                 handed_off = True
-                return IiiCompletion(stream=True, chunks=sse(), model=public_model)
+                return IiiCompletion(
+                    stream=True,
+                    chunks=_CleanupStream(sse(), release_stream),
+                    model=public_model,
+                )
         except BaseException:
             if not handed_off:
                 sem.release()
@@ -3715,12 +3955,18 @@ class IiiEngine:
     # --------------------------------------------------------------- health
     async def health(self) -> dict[str, Any]:
         cfg = self.config_loader()
-        self._ensure_state(cfg)
+        self._merge_state(cfg)
         exits: list[dict[str, Any]] = []
         now = time.time()
-        for url in effective_exits(cfg):
+        urls = effective_exits(cfg)
+        # Probe all exits concurrently: serial 2s probes would exceed the
+        # relay's /health deadline once the pool has a handful of exits.
+        if urls:
+            results = await asyncio.gather(*(self._tcp_alive(url) for url in urls))
+        else:
+            results = []
+        for url, up in zip(urls, results):
             host, port = _host_port(url)
-            up = await self._tcp_alive(url)
             exits.append({"url": url, "up": up, "host": host, "port": port})
         cooldowns = self.cooldowns()
         catalog_info = self.catalog.describe()

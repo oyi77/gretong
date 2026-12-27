@@ -68,6 +68,8 @@ _ENV_KEYS = (
     "III_ROTATE_HEADERS", "III_CURL_IMPERSONATE", "III_CURL_IMPERSONATE_TARGET",
     "III_CURL_IMPERSONATE_TARGETS", "III_LIMIT_RETRY_WINDOW",
     "III_LIMIT_RETRY_INTERVAL", "III_DOUBLE_LAYER_SCRIPT", "CURL_IMPERSONATE",
+    "III_IP_FALLBACKS", "III_IP_FALLBACK_PROVIDERS", "III_IP_FALLBACK_EXITS",
+    "III_IP_FALLBACK_MIN_INTERVAL", "III_IP_FALLBACK_TIMEOUT",
 )
 
 
@@ -817,6 +819,9 @@ class DirectTransportTests(ReliabilityBase, unittest.IsolatedAsyncioTestCase):
         cfg = IiiConfig(
             enabled=True, transport="direct", exits=[], timeout_s=10,
             persist_state=False, models_url=base + "/v1/models",
+            # Unit tests must never reach the built-in keyless per-IP
+            # providers; the tier has dedicated tests in test_ip_fallback.
+            include_ip_fallbacks=False,
         )
         return cfg, IiiEngine(self._catalog(cfg), config_loader=lambda: cfg)
 
@@ -1512,6 +1517,8 @@ class DirectProxyRotationTests(ReliabilityBase, unittest.IsolatedAsyncioTestCase
         )
 
     def _engine(self, cfg: IiiConfig) -> IiiEngine:
+        # Never let unit tests reach the built-in keyless per-IP providers.
+        cfg.include_ip_fallbacks = False
         return IiiEngine(self._catalog(cfg), config_loader=lambda: cfg)
 
     @staticmethod
@@ -2050,6 +2057,8 @@ class EgressPoolUpgradeTests(ReliabilityBase, unittest.IsolatedAsyncioTestCase):
         self.addCleanup(setattr, iii_mod, "_SSL_CONTEXT", saved)
 
     def _engine(self, cfg: IiiConfig) -> IiiEngine:
+        # Never let unit tests reach the built-in keyless per-IP providers.
+        cfg.include_ip_fallbacks = False
         return IiiEngine(self._catalog(cfg), config_loader=lambda: cfg)
 
     def _fake_curl(self) -> tuple[Path, Path]:

@@ -504,6 +504,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                 "limit_retry": health.get("limit_retry", {}),
                 "double_layer_script": health.get("double_layer_script", ""),
                 "auto_egress": health.get("auto_egress", {}),
+                "ip_fallback": health.get("ip_fallback", {}),
                 "rotation": health.get("rotation", {}),
                 "cli": bool(health.get("cli_exists")),
                 "cli_exists": bool(health.get("cli_exists")),

@@ -332,6 +332,27 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
     switches, but `auto_egress` (default on) makes the supervised Tor/usque
     exits available with no flags; both `transport: "cli"` and
     `auto_egress: false` exclude them.
+  * **Per-IP quota last resort (`ip_fallback`).** Some keyless
+    OpenAI-compatible providers meter their free allowance **per source IP**
+    instead of per account.  With `include_ip_fallbacks` on (default,
+    `III_IP_FALLBACKS=0` disables), once *every* opencode.ai exit has failed
+    (per-account free quota exhausted, transport errors, or all routes
+    cooling down) the engine buffers one attempt through each configured
+    provider in order — built in: Pollinations Classic
+    (`openai-fast`, 1 req/45 s and ≤100 replies/day per IP) and APIsFreeLLM
+    (`free-ai`, 10k req / 10M tokens per day per IP) — each dialled through
+    the pooled local exits (an exit cooling down for opencode.ai is still a
+    fresh IP here), so rotating Psiphon/WARP/Tor/usque multiplies the daily
+    allowance.  Providers are throttled by `ip_fallback_min_interval_s`
+    (default 45 s) and each provider+exit pair cools down independently on
+    `429`/errors; streaming requests are answered from the buffered JSON
+    body.  Customise with `ip_fallback_providers`
+    (`label|base-url|model[|token]`, `III_IP_FALLBACK_PROVIDERS` `;`-joined),
+    pin exits with `ip_fallback_exits` (`III_IP_FALLBACK_EXITS`), and tune
+    `ip_fallback_timeout_s`.  `/health` exposes the `ip_fallback` block.
+    These allowances are small and provider limits change without notice —
+    this tier keeps traffic flowing when the opencode.ai bucket is empty; it
+    does not make any upstream unlimited.
 * **WARP route rotation on 429.** On quota/limit failures or tunnel/connect
   failures for a rotatable route, the `direct` transport runs the rotation
   script for that route's port (`rotate_on_limit`, default on;
@@ -843,6 +864,8 @@ outside the gretong home; `sync-nine-router` writes timestamped
 | `III_EXITS_FILE` | path to a file with one HTTP proxy URL per line, merged with `exits` and re-read per request |
 | `III_PERSIST_STATE` | set `0` to disable `store/iii-cooldowns.json` persistence |
 | `III_FALLBACK_URL`, `III_FALLBACK_MODEL`, `III_FALLBACK_MODELS`, `III_FALLBACK_TOKEN`, `III_FALLBACK_TIMEOUT` | relay fallback gateway settings when III routes are cooling/exhausted (`III_FALLBACK_MODELS` is a comma-separated ordered list) |
+| `III_IP_FALLBACKS` | set `0` to disable the keyless per-IP quota last-resort providers (default on; built-in Pollinations Classic + APIsFreeLLM) |
+| `III_IP_FALLBACK_PROVIDERS`, `III_IP_FALLBACK_EXITS`, `III_IP_FALLBACK_MIN_INTERVAL`, `III_IP_FALLBACK_TIMEOUT` | per-IP fallback provider list (`label|base-url|model[|token]`, `;`-separated), pinned exits, per-provider throttle (default `45` s) and attempt timeout (default `60` s) |
 | `III_FALLBACK_FIRST` | relay tries the fallback gateway before III (Workers-first mode) |
 | `GRETONG_III_FALLBACK` | comma-separated Workers AI `@grt/...` models the gateway tries when III fails |
 | `GRETONG_WORKERS_FALLBACK`, `GRETONG_WORKERS_FALLBACKS` | III model(s) (`@grt/iii/<id>`, comma-separated) the gateway tries in order when a Workers AI request fails and the pool is unavailable |

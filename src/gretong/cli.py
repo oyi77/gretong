@@ -485,16 +485,18 @@ def cmd_iii(args: list[str]) -> int:
             "limit_cooldown_s", "fallback_timeout_s",
             "rotate_timeout_s", "rotate_min_interval_s",
             "limit_retry_window_s", "limit_retry_interval_s",
+            "ip_fallback_min_interval_s", "ip_fallback_timeout_s",
         }
         bool_keys = {
             "direct_first", "verify_cli_models", "strict_models",
             "sync_nine_router", "persist_state", "fallback_first",
             "include_warp", "include_tor", "include_usque", "auto_egress",
-            "rotate_on_limit", "rotate_headers",
+            "include_ip_fallbacks", "rotate_on_limit", "rotate_headers",
         }
         list_keys = {
             "exits", "pinned_models", "exclude_models", "fallback_models",
             "curl_impersonate_targets", "usque_exits",
+            "ip_fallback_providers", "ip_fallback_exits",
         }
         try:
             if key in string_keys:

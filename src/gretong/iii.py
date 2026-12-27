@@ -77,6 +77,16 @@ DEFAULT_EXITS = ["http://127.0.0.1:8123", "http://127.0.0.1:8125"]
 DEFAULT_TOR_SOCKS = "socks5h://127.0.0.1:9150"
 DEFAULT_TOR_CONTROL = "127.0.0.1:9151"
 DEFAULT_USQUE_EXITS = ["http://127.0.0.1:55102"]
+# Built-in keyless per-IP quota providers tried as a last resort once every
+# opencode.ai exit has failed.  Format: ``label|base-url|model`` (the token
+# field is optional).  Both endpoints were verified live (HTTP 200) without
+# an API key; their allowance is metered per source IP, so rotating the
+# local exit pool multiplies the usable daily quota.  Limits change without
+# notice -- the engine backs off per endpoint+exit pair on 429.
+DEFAULT_IP_FALLBACK_PROVIDERS = [
+    "pollinations|https://text.pollinations.ai/openai|openai-fast",
+    "apisfreellm|https://api.apisfreellm.com/v1|free-ai",
+]
 LOCAL_PORT_PROBE_TTL_S = 2.0
 LOCAL_EXIT_PROBE_TTL_S = 5.0
 # The opencode.ai inference gateway rejects generic clients at the edge; this
@@ -238,6 +248,56 @@ def _split_exits(value: Any) -> list[str]:
         if normalized and normalized not in out:
             out.append(normalized)
     return out
+
+
+def _parse_ip_fallback_providers(value: Any) -> list[str]:
+    """Normalise ``label|base-url|model[|token]`` per-IP fallback entries."""
+    out: list[str] = []
+    for item in value or []:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        parts = [part.strip() for part in text.split("|")]
+        if len(parts) < 3:
+            continue
+        label, base, model = parts[0], parts[1].rstrip("/"), parts[2]
+        if not label or not base or not model:
+            continue
+        token = parts[3] if len(parts) > 3 else ""
+        entry = f"{label}|{base}|{model}" + (f"|{token}" if token else "")
+        if entry not in out:
+            out.append(entry)
+    return out
+
+
+def ip_fallback_providers(cfg: "IiiConfig") -> list[dict[str, str]]:
+    """Parsed per-IP fallback providers (``{}`` entries are skipped)."""
+    out: list[dict[str, str]] = []
+    for item in _parse_ip_fallback_providers(
+        list(getattr(cfg, "ip_fallback_providers", None) or [])
+    ):
+        parts = item.split("|")
+        if len(parts) < 3:
+            continue
+        out.append({
+            "label": parts[0],
+            "base_url": parts[1],
+            "model": parts[2],
+            "token": parts[3] if len(parts) > 3 else "",
+        })
+    return out
+
+
+def ip_fallback_endpoint(base_url: str) -> str:
+    """Chat-completions URL for a per-IP fallback base URL."""
+    base = str(base_url or "").strip().rstrip("/")
+    if not base:
+        return ""
+    if base.endswith("/chat/completions"):
+        return base
+    if base.endswith("/v1") or base.endswith("/openai"):
+        return base + "/chat/completions"
+    return base + "/v1/chat/completions"
 
 
 def _parse_exit_weights(value: Any) -> dict[str, float]:
@@ -561,6 +621,29 @@ class IiiConfig:
     # local opencode CLI only when that lane fails.  Keeps remote/9Router
     # traffic off the agentic CLI workspace on this host.
     fallback_first: bool = False
+    # Optional per-IP quota last-resort providers (direct transport only).
+    # Each entry is ``label|base-url|model`` or ``label|base-url|model|token``
+    # and is tried in order once EVERY opencode.ai exit has failed (429/free
+    # usage limit, transport error or all routes cooling down).  These are
+    # keyless OpenAI-compatible endpoints (e.g. Pollinations Classic,
+    # APIsFreeLLM) whose daily allowance is metered per IP address, so the
+    # local exit pool (Psiphon/WARP/Tor/usque) multiplies the daily quota;
+    # each endpoint+exit pair gets its own cooldown.  Entries are opt-in:
+    # ``include_ip_fallbacks`` toggles the built-in keyless per-IP providers,
+    # ``ip_fallback_exits`` may pin the exits they use (empty = the normal
+    # pooled exit plan, plus the direct route), and
+    # ``ip_fallback_min_interval_s`` throttles how often a provider is tried
+    # so a failing endpoint is not hammered.  Answers are fully buffered
+    # (streaming is emulated from the final JSON body), and only requests
+    # whose payloads stay inside each provider's published limits should be
+    # enabled -- providers such as Pollinations Classic cap prompt size and
+    # daily replies per IP.
+    include_ip_fallbacks: bool = True
+    ip_fallback_providers: list[str] = field(default_factory=lambda: list(DEFAULT_IP_FALLBACK_PROVIDERS))
+    ip_fallback_exits: list[str] = field(default_factory=list)
+    ip_fallback_min_interval_s: float = 45.0
+    # Timeout for one per-IP fallback attempt.
+    ip_fallback_timeout_s: float = 60.0
     models_url: str = DEFAULT_MODELS_URL
     models_ttl_s: float = 1800.0
     # The opencode /models feed is authoritative by default.  Set this to True
@@ -616,6 +699,7 @@ class IiiConfig:
             ("rotate_timeout_s", float), ("rotate_min_interval_s", float),
             ("rotate_max_per_request", int),
             ("limit_retry_window_s", float), ("limit_retry_interval_s", float),
+            ("ip_fallback_min_interval_s", float), ("ip_fallback_timeout_s", float),
         ):
             if raw.get(key) is not None:
                 try:
@@ -626,6 +710,7 @@ class IiiConfig:
             "direct_first", "verify_cli_models", "strict_models", "sync_nine_router",
             "persist_state", "fallback_first", "include_warp", "include_tor",
             "include_usque", "rotate_on_limit", "rotate_headers", "auto_egress",
+            "include_ip_fallbacks",
         ):
             if key in raw:
                 setattr(cfg, key, bool(raw[key]))
@@ -644,6 +729,7 @@ class IiiConfig:
         for key in (
             "pinned_models", "exclude_models", "fallback_models",
             "curl_impersonate_targets", "usque_exits",
+            "ip_fallback_providers", "ip_fallback_exits",
         ):
             if isinstance(raw.get(key), list):
                 setattr(cfg, key, [str(x).strip() for x in raw[key] if str(x).strip()])
@@ -691,6 +777,8 @@ class IiiConfig:
             ("III_ROTATE_MAX_PER_REQUEST", "rotate_max_per_request", int),
             ("III_LIMIT_RETRY_WINDOW", "limit_retry_window_s", float),
             ("III_LIMIT_RETRY_INTERVAL", "limit_retry_interval_s", float),
+            ("III_IP_FALLBACK_MIN_INTERVAL", "ip_fallback_min_interval_s", float),
+            ("III_IP_FALLBACK_TIMEOUT", "ip_fallback_timeout_s", float),
         ):
             if os.environ.get(env_name):
                 try:
@@ -716,6 +804,12 @@ class IiiConfig:
             cfg.usque_exits = [
                 part.strip() for part in os.environ["III_USQUE_EXITS"].split(",") if part.strip()
             ]
+        if os.environ.get("III_IP_FALLBACK_PROVIDERS") is not None:
+            cfg.ip_fallback_providers = [
+                part.strip() for part in os.environ["III_IP_FALLBACK_PROVIDERS"].split(";") if part.strip()
+            ]
+        if os.environ.get("III_IP_FALLBACK_EXITS") is not None:
+            cfg.ip_fallback_exits = _split_exits(os.environ["III_IP_FALLBACK_EXITS"])
         if os.environ.get("III_FALLBACK_MODELS"):
             cfg.fallback_models = [
                 part.strip() for part in os.environ["III_FALLBACK_MODELS"].split(",") if part.strip()
@@ -739,6 +833,7 @@ class IiiConfig:
             ("include_tor", "III_INCLUDE_TOR"),
             ("include_usque", "III_INCLUDE_USQUE"),
             ("auto_egress", "III_AUTO_EGRESS"),
+            ("include_ip_fallbacks", "III_IP_FALLBACKS"),
             ("rotate_on_limit", "III_ROTATE_ON_LIMIT"),
             ("rotate_headers", "III_ROTATE_HEADERS"),
         ):
@@ -795,6 +890,10 @@ class IiiConfig:
         cfg.exit_weights = _parse_exit_weights(cfg.exit_weights)
         cfg.limit_retry_window_s = max(0.0, float(cfg.limit_retry_window_s or 0.0))
         cfg.limit_retry_interval_s = max(0.05, float(cfg.limit_retry_interval_s or 15.0))
+        cfg.ip_fallback_min_interval_s = max(0.0, float(cfg.ip_fallback_min_interval_s if cfg.ip_fallback_min_interval_s is not None else 45.0))
+        cfg.ip_fallback_timeout_s = max(5.0, float(cfg.ip_fallback_timeout_s or 60.0))
+        cfg.ip_fallback_providers = _parse_ip_fallback_providers(cfg.ip_fallback_providers)
+        cfg.ip_fallback_exits = _split_exits(cfg.ip_fallback_exits) if cfg.ip_fallback_exits else []
         raw_curl = str(cfg.curl_impersonate or "").strip()
         if raw_curl.lower() in ("", "off", "none", "0", "false", "no", "disabled"):
             cfg.curl_impersonate = ""
@@ -871,6 +970,11 @@ class IiiConfig:
             "fallback_token": self.fallback_token,
             "fallback_timeout_s": self.fallback_timeout_s,
             "fallback_first": self.fallback_first,
+            "include_ip_fallbacks": self.include_ip_fallbacks,
+            "ip_fallback_providers": list(self.ip_fallback_providers),
+            "ip_fallback_exits": list(self.ip_fallback_exits),
+            "ip_fallback_min_interval_s": self.ip_fallback_min_interval_s,
+            "ip_fallback_timeout_s": self.ip_fallback_timeout_s,
             "models_url": self.models_url,
             "models_ttl_s": self.models_ttl_s,
             "verify_cli_models": self.verify_cli_models,
@@ -2073,19 +2177,26 @@ def _sanitize_upstream_headers(headers: dict[str, str]) -> dict[str, str]:
 
 def _direct_headers(
     cfg: IiiConfig, stream: bool, identity: int = 0, *, for_curl: bool = False,
+    token: str | None = None, opencode_identity: bool = True,
 ) -> dict[str, str]:
     """Headers for one upstream attempt with rotating browser-like identity.
 
     The direct bridge never forwards caller headers, so forwarding headers
     cannot leak by construction; ``_sanitize_upstream_headers`` is a final
-    guard for anything added here or by future transports.
+    guard for anything added here or by future transports.  Per-IP fallback
+    providers pass their own ``token`` (empty = no Authorization header at
+    all, for keyless endpoints) and disable the opencode client marker.
     """
-    headers = {
+    headers: dict[str, str] = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream" if stream else "application/json",
-        "Authorization": "Bearer public",
-        "x-opencode-client": "cli",
     }
+    if token is None:
+        headers["Authorization"] = "Bearer public"
+    elif token:
+        headers["Authorization"] = f"Bearer {token}"
+    if opencode_identity:
+        headers["x-opencode-client"] = "cli"
     if for_curl:
         # curl-impersonate supplies a complete browser header set (including
         # its own User-Agent) for the chosen profile.  Only override the UA
@@ -2178,22 +2289,28 @@ def _curl_proxy_args(proxy: str | None) -> list[str]:
 
 def _curl_argv(
     cfg: IiiConfig, exe: Path, proxy: str | None, stream: bool, identity: int,
+    *, url: str | None = None, timeout_s: float | None = None,
+    token: str | None = None, opencode_identity: bool = True,
 ) -> list[str]:
     if exe.suffix.lower() == ".py":
         argv = [sys.executable, str(exe)]
     else:
         argv = [str(exe)]
-    timeout = max(1, int(cfg.timeout_s or 300))
+    timeout = max(1, int(timeout_s if timeout_s is not None else (cfg.timeout_s or 300)))
     argv += [
         "--impersonate", _curl_target(cfg, identity),
         "-sS", "--compressed", "--suppress-connect-headers",
-        "-D", "-", "-X", "POST", direct_chat_url(cfg),
+        "-D", "-", "-X", "POST", url or direct_chat_url(cfg),
         "-m", str(timeout), "--connect-timeout", str(min(15, timeout)),
     ]
     if stream:
         argv.append("-N")
     argv += ["-H", "Expect:"]
-    for key, value in _direct_headers(cfg, stream, identity, for_curl=True).items():
+    headers = _direct_headers(
+        cfg, stream, identity, for_curl=True,
+        token=token, opencode_identity=opencode_identity,
+    )
+    for key, value in headers.items():
         argv += ["-H", f"{key}: {value}"]
     argv += ["--data-binary", "@-", *_curl_proxy_args(proxy)]
     return argv
@@ -2234,9 +2351,14 @@ def _curl_error_text(returncode: int, stderr: bytes | str) -> str:
 
 def _direct_post_json_curl(
     cfg: IiiConfig, exe: Path, body_bytes: bytes, proxy: str | None, identity: int,
+    *, url: str | None = None, timeout_s: float | None = None,
+    token: str | None = None, opencode_identity: bool = True,
 ) -> tuple[dict[str, Any] | None, str]:
-    argv = _curl_argv(cfg, exe, proxy, False, identity)
-    timeout = float(cfg.timeout_s or 300) + 5.0
+    argv = _curl_argv(
+        cfg, exe, proxy, False, identity,
+        url=url, timeout_s=timeout_s, token=token, opencode_identity=opencode_identity,
+    )
+    timeout = float(timeout_s if timeout_s is not None else (cfg.timeout_s or 300)) + 5.0
     try:
         proc = subprocess.run(argv, input=body_bytes, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -2428,18 +2550,34 @@ def _read_sse_line(stream: Any, max_bytes: int = 1024 * 1024) -> bytes:
             return b"".join(parts)
 
 
-def _direct_post_json_sync(
-    cfg: IiiConfig, body_bytes: bytes, proxy: str | None, identity: int = 0,
+def _post_json_sync_at(
+    cfg: IiiConfig, url: str, body_bytes: bytes, proxy: str | None,
+    identity: int = 0, *, timeout_s: float | None = None,
+    token: str | None = None, opencode_identity: bool = True,
 ) -> tuple[dict[str, Any] | None, str]:
+    """POST JSON to an arbitrary OpenAI-compatible URL through ``proxy``.
+
+    The opencode.ai transport uses this with the default URL and the usual
+    ``Bearer public`` identity; per-IP fallback providers pass their own URL
+    and (optional) token instead, so their quota is metered per source IP
+    without leaking opencode's client identity headers.
+    """
     exe = curl_impersonate_path(cfg)
     if exe is not None:
-        return _direct_post_json_curl(cfg, exe, body_bytes, proxy, identity)
+        return _direct_post_json_curl(
+            cfg, exe, body_bytes, proxy, identity,
+            url=url, timeout_s=timeout_s, token=token,
+            opencode_identity=opencode_identity,
+        )
     conn: Any = None
-    timeout = max(1.0, float(cfg.timeout_s))
+    timeout = max(1.0, float(timeout_s if timeout_s is not None else cfg.timeout_s))
     deadline = time.monotonic() + timeout
     try:
-        conn, target, extra_headers = _direct_connection(direct_chat_url(cfg), proxy, timeout)
-        headers = _direct_headers(cfg, stream=False, identity=identity)
+        conn, target, extra_headers = _direct_connection(url, proxy, timeout)
+        headers = _direct_headers(
+            cfg, stream=False, identity=identity,
+            token=token, opencode_identity=opencode_identity,
+        )
         headers.update(extra_headers)
         conn.request("POST", target, body=body_bytes, headers=headers)
         remaining = deadline - time.monotonic()
@@ -2458,12 +2596,18 @@ def _direct_post_json_sync(
             return None, _http_error_text(status, resp.headers, raw)
         raw = _read_http_response_body(conn, resp, deadline)
     except (TimeoutError, socket.timeout):
-        return None, f"timeout after {cfg.timeout_s}s"
+        return None, f"timeout after {timeout:.0f}s"
     except Exception as err:
         return None, f"{err.__class__.__name__}: {str(err)[:250]}"
     finally:
         _close_connection(conn)
     return _parse_direct_json_response(raw, status)
+
+
+def _direct_post_json_sync(
+    cfg: IiiConfig, body_bytes: bytes, proxy: str | None, identity: int = 0,
+) -> tuple[dict[str, Any] | None, str]:
+    return _post_json_sync_at(cfg, direct_chat_url(cfg), body_bytes, proxy, identity)
 
 
 def _direct_message_text(data: dict[str, Any] | None) -> str:
@@ -3107,7 +3251,10 @@ class IiiEngine:
         self.stats = {
             "requests": 0, "ok": 0, "failed": 0, "active": 0, "attempts": 0,
             "rotations": 0, "rotation_failures": 0, "limit_retries": 0,
+            "ip_fallback_ok": 0, "ip_fallback_attempts": 0,
         }
+        self._ip_fallback_last_try: dict[str, float] = {}
+        self._ip_fallback_cooldowns: dict[str, tuple[float, str]] = {}
 
     def _uses_direct(self, cfg: IiiConfig) -> bool:
         return cfg.transport != "cli" and not self._custom_attempt
@@ -3131,6 +3278,185 @@ class IiiEngine:
             )
         except asyncio.TimeoutError:
             return None, f"timeout after {cfg.timeout_s}s"
+
+    # ------------------------------------------------- per-IP quota providers
+    def _ip_fallback_key(self, label: str, proxy: str | None) -> str:
+        return f"ip:{label}@{_route_key(proxy)}"
+
+    def _ip_fallback_routes(self, cfg: IiiConfig) -> list[str | None]:
+        """Exits for per-IP providers: pinned list, else the pooled exits.
+
+        An exit that is cooling down for opencode.ai (per-account quota) is
+        still a fresh *IP* for a per-IP provider, so routes must NOT be
+        filtered by opencode cooldowns here -- only the provider's own
+        per-exit cooldowns apply.  Ordering follows the pool policy.
+        """
+        pinned = [normalize_exit(item) for item in (cfg.ip_fallback_exits or [])]
+        pinned = [item for item in pinned if item]
+        if pinned:
+            return list(dict.fromkeys(pinned))
+        exits = effective_exits(cfg)
+        with self._lock:
+            ordered = self._order_exits_locked(cfg, exits) if exits else []
+        routes: list[str | None] = []
+        if cfg.direct_first:
+            routes.append(None)
+        routes.extend(ordered)
+        if not cfg.direct_first:
+            routes.append(None)
+        return list(dict.fromkeys(routes))
+
+    async def _ip_fallback_attempt(
+        self, cfg: IiiConfig, provider: dict[str, str], payload: dict[str, Any],
+        proxy: str | None, *,
+        timeout_s: float | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        """One buffered attempt against a keyless per-IP provider endpoint."""
+        url = ip_fallback_endpoint(provider.get("base_url") or "")
+        if not url:
+            return None, "invalid per-IP fallback base URL"
+        body = _direct_body(payload, provider.get("model") or "", stream=False)
+        data = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        identity = self._next_identity()
+        timeout = float(
+            timeout_s if timeout_s is not None
+            else (cfg.ip_fallback_timeout_s or cfg.fallback_timeout_s or 60.0)
+        )
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(
+                    _post_json_sync_at, cfg, url, data, proxy, identity,
+                    timeout_s=timeout,
+                    token=(provider.get("token") or ""),
+                    opencode_identity=False,
+                ),
+                timeout=timeout + 5.0,
+            )
+        except asyncio.TimeoutError:
+            return None, f"timeout after {timeout:.0f}s"
+
+    def _ip_fallback_cooling(self, key: str) -> bool:
+        item = self._ip_fallback_cooldowns.get(key)
+        return bool(item and item[0] > time.time())
+
+    def _ip_fallback_ready(self, cfg: IiiConfig, label: str) -> bool:
+        interval = max(0.0, float(cfg.ip_fallback_min_interval_s or 0.0))
+        if interval <= 0:
+            return True
+        return time.time() - self._ip_fallback_last_try.get(label, 0.0) >= interval
+
+    async def _try_ip_fallbacks(
+        self, cfg: IiiConfig, payload: dict[str, Any], *,
+        public_model: str = "", timeout_s: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Try the configured per-IP providers through local exits.
+
+        Each provider is throttled by ``ip_fallback_min_interval_s`` and each
+        provider+exit pair has its own cooldown, so a daily per-IP allowance
+        is spent across the exit pool instead of being hammered on one IP.
+        Returns a normalised completion dict (the caller stamps its model).
+        """
+        if not bool(getattr(cfg, "include_ip_fallbacks", True)):
+            return None
+        providers = ip_fallback_providers(cfg)
+        if not providers:
+            return None
+        routes = self._ip_fallback_routes(cfg)
+        for provider in providers:
+            label = provider.get("label") or provider.get("model") or "ip"
+            if not self._ip_fallback_ready(cfg, label):
+                continue
+            for proxy in routes:
+                key = self._ip_fallback_key(label, proxy)
+                if self._ip_fallback_cooling(key):
+                    continue
+                self._ip_fallback_last_try[label] = time.time()
+                self.stats["ip_fallback_attempts"] = int(self.stats.get("ip_fallback_attempts", 0)) + 1
+                data, error = await self._ip_fallback_attempt(
+                    cfg, provider, payload, proxy, timeout_s=timeout_s,
+                )
+                if data is not None:
+                    self._ip_fallback_cooldowns.pop(key, None)
+                    self.stats["ip_fallback_ok"] = int(self.stats.get("ip_fallback_ok", 0)) + 1
+                    result = dict(data)
+                    result["model"] = public_model or provider.get("model") or ""
+                    if "id" not in result:
+                        result["id"] = "chatcmpl-" + uuid.uuid4().hex[:24]
+                    if "object" not in result:
+                        result["object"] = "chat.completion"
+                    return result
+                if _is_client_error_text(error):
+                    # Request-shape error (e.g. prompt too large for this
+                    # provider): trying other exits cannot fix it.
+                    break
+                retry_after = _limit_wait(error, cfg.limit_cooldown_s)
+                seconds = retry_after if retry_after is not None else max(
+                    float(cfg.exit_cooldown_s or 120.0),
+                    float(cfg.direct_cooldown_s or 60.0),
+                )
+                self._ip_fallback_cooldowns[key] = (
+                    time.time() + max(1.0, float(seconds)),
+                    _strip_error_meta(error)[:200],
+                )
+        return None
+
+    async def _ip_fallback_buffered(
+        self, cfg: IiiConfig, public_model: str, payload: dict[str, Any], stream: bool,
+    ) -> IiiCompletion | None:
+        """Serve a request from the per-IP providers (buffered, no live stream)."""
+        sem = await self._acquire_slot(cfg)
+        try:
+            self.stats["active"] += 1
+            try:
+                data = await self._try_ip_fallbacks(
+                    cfg, payload, public_model=public_model,
+                )
+            finally:
+                self.stats["active"] -= 1
+        finally:
+            sem.release()
+        if data is None:
+            return None
+        if stream:
+            return IiiCompletion(
+                stream=True,
+                chunks=completion_to_sse(data),
+                model=public_model,
+            )
+        return IiiCompletion(stream=False, data=data, model=public_model)
+
+    def ip_fallback_status(self, cfg: IiiConfig) -> dict[str, Any]:
+        """Configured per-IP providers, cooldowns and lifetime counters."""
+        now = time.time()
+        providers: list[dict[str, Any]] = []
+        for provider in ip_fallback_providers(cfg):
+            label = provider.get("label") or ""
+            cooling = {
+                key[len("ip:"):]: round(until - now, 1)
+                for key, (until, _reason) in self._ip_fallback_cooldowns.items()
+                if key.startswith(f"ip:{label}@") and until > now
+            }
+            providers.append({
+                "label": label,
+                "base_url": provider.get("base_url") or "",
+                "model": provider.get("model") or "",
+                "has_token": bool(provider.get("token")),
+                "cooling_routes": cooling,
+                "next_try_in_s": round(
+                    max(0.0, float(cfg.ip_fallback_min_interval_s or 0.0)
+                        - (now - self._ip_fallback_last_try.get(label, 0.0))),
+                    1,
+                ) if self._ip_fallback_last_try.get(label) else 0.0,
+            })
+        return {
+            "enabled": bool(getattr(cfg, "include_ip_fallbacks", True)),
+            "providers": providers,
+            "exits": list(cfg.ip_fallback_exits or []),
+            "min_interval_s": float(cfg.ip_fallback_min_interval_s or 0.0),
+            "timeout_s": float(cfg.ip_fallback_timeout_s or 0.0),
+            "attempts": int(self.stats.get("ip_fallback_attempts", 0)),
+            "ok": int(self.stats.get("ip_fallback_ok", 0)),
+        }
 
     def _semaphore(self, cfg: IiiConfig) -> asyncio.Semaphore:
         limit = max(1, int(cfg.max_parallel or 1))
@@ -3736,12 +4062,22 @@ class IiiEngine:
                 raise IiiError(_encode_error_meta("messages must be a list", status=400, kind="invalid-request"))
             plan = await self._plan_for_request(cfg)
             if not plan:
+                # Every opencode.ai exit is cooling down (the per-account free
+                # quota is exhausted on all of them): fall through to the
+                # per-IP quota providers before failing the request.
+                served = await self._ip_fallback_buffered(
+                    cfg, public_model, request_payload, stream,
+                )
+                if served is not None:
+                    self.stats["ok"] += 1
+                    return served
                 self.stats["failed"] += 1
                 raise self._cooling_error(cfg)
             if stream:
                 return await self._complete_direct_stream(cfg, public_model, model_id, request_payload, plan)
             return await self._complete_direct_json(cfg, public_model, model_id, request_payload, plan)
         messages = payload.get("messages") if isinstance(payload, dict) else None
+
         specs = normalize_tools(payload.get("tools") if isinstance(payload, dict) else None)
         choice = payload.get("tool_choice") if isinstance(payload, dict) else None
         mode, forced = tool_choice_mode({"tool_choice": choice}, specs)
@@ -3852,6 +4188,15 @@ class IiiEngine:
             if not next_plan:
                 break
             current_plan = list(next_plan)
+        if not client_error:
+            # All opencode.ai exits failed (limits/transport): last resort is
+            # the per-IP quota providers (buffered; streaming emulated).
+            served = await self._ip_fallback_buffered(
+                cfg, public_model, payload, False,
+            )
+            if served is not None:
+                self.stats["ok"] += 1
+                return served
         self.stats["failed"] += 1
         if client_error:
             raise IiiError(client_error)
@@ -4073,6 +4418,13 @@ class IiiEngine:
             if not next_plan:
                 break
             current_plan = list(next_plan)
+        if not client_error:
+            served = await self._ip_fallback_buffered(
+                cfg, public_model, payload, True,
+            )
+            if served is not None:
+                self.stats["ok"] += 1
+                return served
         self.stats["failed"] += 1
         if client_error:
             raise IiiError(client_error)
@@ -4299,6 +4651,7 @@ class IiiEngine:
                 "max_per_request": cfg.rotate_max_per_request,
                 "timeout_s": cfg.rotate_timeout_s,
             },
+            "ip_fallback": self.ip_fallback_status(cfg),
             "direct_user_agent": cfg.direct_user_agent or DIRECT_USER_AGENT,
             "cli": cfg.cli,
             "cli_exists": cfg.cli_exists,

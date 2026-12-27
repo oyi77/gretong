@@ -209,6 +209,44 @@ class HedgeCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(engine.stats["active"], 0)
         self.assertEqual(engine.stats["attempts"], 3)
 
+    async def test_hedged_stream_first_chunk_wins_and_accounting_balanced(self) -> None:
+        cfg = self._cfg(self.base)
+        engine = self._engine(cfg)
+
+        async def fake_events(_self: IiiEngine, _cfg: IiiConfig, session: Any, _public: str):
+            proxy = session.proxy
+            if proxy == "http://b:2":
+                await asyncio.sleep(0.05)
+                yield ("chunk", {"choices": [{"delta": {"content": "STREAM WIN"}}]})
+                yield ("done", None)
+                return
+            await asyncio.sleep(30)
+            yield ("error", "boom [iii:status=503]")
+
+        engine._direct_stream_events = fake_events.__get__(engine, IiiEngine)  # type: ignore[method-assign]
+        started = time.monotonic()
+        winner, failures, client = await engine._hedged_direct_open_stream(
+            cfg, "@grt/iii/" + BIG, BIG, {"messages": []},
+            [None, "http://a:1", "http://b:2"],
+        )
+        elapsed = time.monotonic() - started
+        self.assertIsNotNone(winner)
+        assert winner is not None
+        self.assertEqual(winner[0], "http://b:2")
+        self.assertLess(elapsed, 1.5)
+        # Winner still owes its slot accounting until the caller finishes.
+        self.assertEqual(engine.stats["active"], 1)
+        _proxy, _chunk, gen, session, sem = winner
+        try:
+            async for _kind, _value in gen:
+                pass
+        finally:
+            await session.aclose()
+            engine.stats["active"] -= 1
+            sem.release()
+        self.assertEqual(engine.stats["active"], 0)
+        self.assertEqual(engine.stats["attempts"], 3)
+
     async def test_hedge_disabled_keeps_sequential_order(self) -> None:
         cfg = self._cfg(self.base, hedge_parallel_attempts=0)
         engine = self._engine(cfg)

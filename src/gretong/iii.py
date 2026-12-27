@@ -4642,18 +4642,28 @@ class IiiEngine:
         loser accounting cannot drift.  Losing sessions are closed (killing
         their curl/worker thread) without recording cooldowns.
         """
+        live_sessions: list[tuple[Any, Any]] = []
+
         async def open_one(proxy: str | None, sem: asyncio.Semaphore) -> tuple[str | None, dict[str, Any] | None, str, Any, Any, asyncio.Semaphore]:
+            # Slot accounting lives here and only here: exactly one release
+            # per acquired slot, on every exit path except a winning return
+            # (whose slot the caller owns until streaming ends).
             self.stats["attempts"] += 1
             self.stats["active"] += 1
             body = _direct_body(payload, model_id, stream=True)
             body_bytes = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
             session = _DirectStreamSession(cfg, body_bytes, proxy, self._next_identity())
             gen: Any = None
+            won = False
             try:
                 session.start()
                 gen = self._direct_stream_events(cfg, session, public_model)
+                # Register immediately so the finally block can close this
+                # session even while the task is still blocked reading it.
+                live_sessions.append((gen, session))
                 async for kind, value in gen:
                     if kind == "chunk":
+                        won = True
                         return proxy, value, "", gen, session, sem
                     if kind == "error":
                         return proxy, None, str(value), gen, session, sem
@@ -4670,9 +4680,11 @@ class IiiEngine:
                     await session.aclose()
                 except Exception:
                     pass
-                self.stats["active"] -= 1
-                sem.release()
                 raise
+            finally:
+                if not won:
+                    self.stats["active"] -= 1
+                    sem.release()
 
         async def open_with_slot(proxy: str | None) -> Any:
             own = await self._acquire_slot(cfg)
@@ -4686,50 +4698,42 @@ class IiiEngine:
         winner: tuple[str | None, dict[str, Any], Any, Any, asyncio.Semaphore] | None = None
         failures: list[tuple[str | None, str]] = []
         client_error = ""
-        losers: list[tuple[Any, Any, asyncio.Semaphore]] = []
         try:
             pending = set(tasks)
             while pending:
                 done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
                     try:
-                        proxy, chunk, error, gen, session, sem = task.result()
+                        proxy, chunk, error, gen, session, _sem = task.result()
                     except BaseException:
                         continue
                     if chunk is not None:
-                        winner = (proxy, chunk, gen, session, sem)
+                        winner = (proxy, chunk, gen, session, _sem)
                         break
                     if _is_client_error_text(error):
                         client_error = error
                     failures.append((proxy, error))
-                    losers.append((gen, session, sem))
                 if winner is not None or client_error:
                     break
         finally:
             for task in tasks:
                 if not task.done():
                     task.cancel()
+            # Reap cancelled tasks with a short bounded wait.  open_one's
+            # except path closes its own session and releases its slot
+            # exactly once; awaiting session.aclose() serially here would
+            # serialise on aclose()'s shielded worker wait (seconds per
+            # loser) and reintroduce the hedge latency being removed.
+            # Sessions whose tasks outlive this reap are closed by their
+            # own except paths in the background (aclose is idempotent via
+            # the closed flag the worker thread polls).
             if tasks:
-                results = await asyncio.gather(*tasks, return_exceptions=True)
-                for result in results:
-                    if isinstance(result, BaseException):
-                        continue
-                    _proxy, _chunk, _error, rgen, rsession, rsem = result
-                    if winner is not None and rsession is winner[3]:
-                        continue
-                    losers.append((rgen, rsession, rsem))
-            for gen, session, sem in losers:
-                if gen is not None:
-                    try:
-                        await gen.aclose()
-                    except Exception:
-                        pass
                 try:
-                    await session.aclose()
-                except Exception:
+                    await asyncio.wait_for(
+                        asyncio.gather(*tasks, return_exceptions=True), timeout=0.5,
+                    )
+                except (asyncio.TimeoutError, TimeoutError):
                     pass
-                self.stats["active"] -= 1
-                sem.release()
         if winner is not None:
             return winner, failures, client_error
         return None, failures, client_error

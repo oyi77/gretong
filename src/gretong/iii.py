@@ -3390,10 +3390,18 @@ class IiiEngine:
                     # provider): trying other exits cannot fix it.
                     break
                 retry_after = _limit_wait(error, cfg.limit_cooldown_s)
-                seconds = retry_after if retry_after is not None else max(
-                    float(cfg.exit_cooldown_s or 120.0),
-                    float(cfg.direct_cooldown_s or 60.0),
-                )
+                if retry_after is not None:
+                    seconds = retry_after
+                elif _is_rotation_transport_error(error):
+                    # The exit could not reach the provider at all (dead
+                    # tunnel): short cooldown so the pool keeps rotating
+                    # instead of parking this IP for the full quota window.
+                    seconds = float(cfg.exit_cooldown_s or 120.0)
+                else:
+                    seconds = max(
+                        float(cfg.exit_cooldown_s or 120.0),
+                        float(cfg.direct_cooldown_s or 60.0),
+                    )
                 self._ip_fallback_cooldowns[key] = (
                     time.time() + max(1.0, float(seconds)),
                     _strip_error_meta(error)[:200],

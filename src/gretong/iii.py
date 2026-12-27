@@ -3267,7 +3267,12 @@ class IiiEngine:
         # re-waiting the retry window) independently after every restart.
         self._quota_exhausted_until: float = 0.0
         self._quota_exhausted_reason: str = ""
-        self._quota_breaker_seen: bool = False
+        # Watermark of the last shared (until, reason) this process adopted
+        # or cleared.  Adoption re-checks the shared file whenever the local
+        # breaker is closed, but never resurrects a value at or below the
+        # watermark (i.e. one this process already cleared).
+        self._quota_breaker_seen_until: float = 0.0
+        self._quota_breaker_seen_reason: str = ""
 
     def _uses_direct(self, cfg: IiiConfig) -> bool:
         return cfg.transport != "cli" and not self._custom_attempt
@@ -3294,24 +3299,34 @@ class IiiEngine:
         return bool(ip_fallback_providers(cfg))
 
     def _adopt_shared_quota_breaker(self, cfg: IiiConfig) -> None:
-        """Adopt the persisted shared breaker (once per process).
+        """Adopt the persisted shared breaker when the local one is closed.
 
-        ``_save_state`` runs at most once per failed attempt, so a process
-        that has not observed the shared file yet cannot tell a fresh local
-        trip from a missing one; adopting once at first lookup (plus on
-        clears, via ``_clear_quota_breaker`` checking the on-disk value) is
-        enough for the gateway/relays to converge on one breaker.
+        Runs on every lookup while closed (cheap file read) so a breaker
+        tripped by the gateway is picked up by long-lived relays too.  The
+        seen-watermark prevents resurrecting a value this process already
+        cleared; a strictly newer trip (later ``until``, or same window with
+        a different reason) is always adopted.
         """
-        if self._quota_breaker_seen or not getattr(cfg, "persist_state", False):
+        if not getattr(cfg, "persist_state", False):
             return
-        self._quota_breaker_seen = True
         persisted = self._read_quota_breaker_file()
         if persisted is None:
             return
         until, reason = persisted
-        if until > time.time() and until > self._quota_exhausted_until:
+        if until <= time.time():
+            return
+        if until < self._quota_breaker_seen_until:
+            return
+        if (
+            until == self._quota_breaker_seen_until
+            and reason == self._quota_breaker_seen_reason
+        ):
+            return
+        if until > self._quota_exhausted_until:
             self._quota_exhausted_until = until
             self._quota_exhausted_reason = reason
+        self._quota_breaker_seen_until = until
+        self._quota_breaker_seen_reason = reason
 
     def _read_quota_breaker_file(self) -> tuple[float, str] | None:
         try:
@@ -3347,18 +3362,26 @@ class IiiEngine:
             if _is_account_quota_error_text(error):
                 self._quota_exhausted_reason = reason[:200]
                 break
-        self._quota_breaker_seen = True
+        self._quota_breaker_seen_until = float(self._quota_exhausted_until or 0.0)
+        self._quota_breaker_seen_reason = self._quota_exhausted_reason or ""
         self._save_state(cfg)
         self.stats["quota_breaker_hits"] = int(self.stats.get("quota_breaker_hits", 0)) + 1
 
     def _clear_quota_breaker(self) -> None:
         # A direct success proves the pool is alive again: clear the local
         # copy and remove the shared entry so other processes stop skipping
-        # the primary.  `_quota_breaker_seen` prevents this process from
-        # immediately re-adopting a stale shared value on the next lookup.
+        # the primary.  The seen-watermark records the cleared window so
+        # this process cannot immediately re-adopt it on the next lookup.
+        cleared_until = float(self._quota_exhausted_until or 0.0)
+        shared = self._read_quota_breaker_file()
+        if shared is not None and shared[0] > cleared_until:
+            cleared_until, cleared_reason = shared
+        else:
+            cleared_reason = self._quota_exhausted_reason or ""
         self._quota_exhausted_until = 0.0
         self._quota_exhausted_reason = ""
-        self._quota_breaker_seen = True
+        self._quota_breaker_seen_until = cleared_until
+        self._quota_breaker_seen_reason = cleared_reason
         try:
             self._save_state(self.config_loader())
         except Exception:
@@ -3730,7 +3753,7 @@ class IiiEngine:
                 # cooldowns so every gretong process sharing this home trips
                 # (and clears) the same breaker.  Rules:
                 # * local open (until > now): wins, written as-is;
-                # * local closed by an explicit clear (``_quota_breaker_seen``
+                # * local closed by an explicit clear (seen-watermark set
                 #   with until <= now): the shared entry is removed (a direct
                 #   success proved the pool alive) -- unless another process
                 #   re-tripped it to a strictly later window meanwhile;
@@ -3752,7 +3775,7 @@ class IiiEngine:
                         "until": round(local_until, 3),
                         "reason": self._quota_exhausted_reason or "",
                     }
-                elif self._quota_breaker_seen and local_until <= now:
+                elif self._quota_breaker_seen_until > 0 and local_until <= now:
                     # This process cleared (or expired) the breaker: drop the
                     # shared entry so peers stop skipping the primary.  A peer
                     # that re-tripped later will simply write it again.
@@ -3762,10 +3785,11 @@ class IiiEngine:
                         "until": round(shared_until, 3),
                         "reason": shared_reason,
                     }
-                    if shared_until > local_until and not self._quota_breaker_seen:
+                    if shared_until > local_until and not self._quota_breaker_seen_until:
                         self._quota_exhausted_until = shared_until
                         self._quota_exhausted_reason = shared_reason
-                        self._quota_breaker_seen = True
+                        self._quota_breaker_seen_until = shared_until
+                        self._quota_breaker_seen_reason = shared_reason
                 fd, tmp = tempfile.mkstemp(prefix=".iii-cd-", suffix=".json", dir=str(path.parent))
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     json.dump(payload, fh, separators=(",", ":"), ensure_ascii=False)

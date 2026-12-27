@@ -478,6 +478,7 @@ def cmd_iii(args: list[str]) -> int:
         }
         int_keys = {
             "timeout_s", "max_parallel", "max_queue", "rotate_max_per_request",
+            "hedge_parallel_attempts",
         }
         float_keys = {
             "direct_cooldown_s", "exit_cooldown_s", "models_ttl_s",

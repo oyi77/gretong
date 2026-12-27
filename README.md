@@ -332,6 +332,14 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
     switches, but `auto_egress` (default on) makes the supervised Tor/usque
     exits available with no flags; both `transport: "cli"` and
     `auto_egress: false` exclude them.
+  * **Hedged first round (`hedge_parallel_attempts`, default 4).** On a cold
+    pool the engine races the first planned proxy exits concurrently (capped
+    by `max_parallel`, each attempt still holding one work slot) and commits
+    to the first success/first chunk, cancelling the losers without recording
+    cooldowns for them.  Only the first round is hedged, and only when the
+    plan holds at least two proxy exits; rotations and the limit-retry window
+    stay sequential.  Set `hedge_parallel_attempts` (or
+    `III_HEDGE_ATTEMPTS`) to `0`/`1` for the legacy sequential sweep.
   * **Per-account quota circuit breaker + per-IP last resort
     (`ip_fallback`).** The opencode.ai free bucket is metered **per account**,
     not per IP: when every exit answers `FreeUsageLimitError`, a fresh IP,
@@ -873,6 +881,7 @@ outside the gretong home; `sync-nine-router` writes timestamped
 | `III_PERSIST_STATE` | set `0` to disable `store/iii-cooldowns.json` persistence |
 | `III_FALLBACK_URL`, `III_FALLBACK_MODEL`, `III_FALLBACK_MODELS`, `III_FALLBACK_TOKEN`, `III_FALLBACK_TIMEOUT` | relay fallback gateway settings when III routes are cooling/exhausted (`III_FALLBACK_MODELS` is a comma-separated ordered list) |
 | `III_IP_FALLBACKS` | set `0` to disable the keyless per-IP quota last-resort providers (default on; built-in Pollinations Classic + APIsFreeLLM) |
+| `III_HEDGE_ATTEMPTS` | concurrent first-round direct attempts (default `4`, capped by `III_MAX_PARALLEL`; `0` disables hedging) |
 | `III_IP_FALLBACK_PROVIDERS`, `III_IP_FALLBACK_EXITS`, `III_IP_FALLBACK_MIN_INTERVAL`, `III_IP_FALLBACK_TIMEOUT` | per-IP fallback provider list (`label|base-url|model[|token]`, `;`-separated), pinned exits, per-provider throttle (default `45` s) and attempt timeout (default `60` s) |
 | `III_FALLBACK_FIRST` | relay tries the fallback gateway before III (Workers-first mode) |
 | `GRETONG_III_FALLBACK` | comma-separated Workers AI `@grt/...` models the gateway tries when III fails |

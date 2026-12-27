@@ -639,6 +639,13 @@ class IiiConfig:
     # enabled -- providers such as Pollinations Classic cap prompt size and
     # daily replies per IP.
     include_ip_fallbacks: bool = True
+    # Hedge the first direct round: race up to this many planned exits
+    # concurrently (capped by ``max_parallel`` work slots) and take the first
+    # success/first chunk, cancelling the losers.  ``0`` or ``1`` keeps the
+    # legacy sequential sweep.  Only the first round is hedged; rotations and
+    # the limit-retry window stay sequential, and each attempt still holds
+    # exactly one work slot, so backpressure is unchanged.
+    hedge_parallel_attempts: int = 4
     ip_fallback_providers: list[str] = field(default_factory=lambda: list(DEFAULT_IP_FALLBACK_PROVIDERS))
     ip_fallback_exits: list[str] = field(default_factory=list)
     ip_fallback_min_interval_s: float = 45.0
@@ -692,7 +699,7 @@ class IiiConfig:
         if "exits" in raw:
             cfg.exits = _split_exits(raw.get("exits"))
         for key, caster in (
-            ("timeout_s", int), ("max_parallel", int), ("direct_cooldown_s", float),
+            ("timeout_s", int), ("max_parallel", int), ("hedge_parallel_attempts", int), ("direct_cooldown_s", float),
             ("exit_cooldown_s", float), ("models_ttl_s", float), ("cli_probe_timeout_s", float),
             ("monitor_interval_s", float), ("max_queue", int), ("queue_timeout_s", float),
             ("limit_cooldown_s", float), ("fallback_timeout_s", float),
@@ -758,6 +765,11 @@ class IiiConfig:
         if os.environ.get("III_MAX_PARALLEL"):
             try:
                 cfg.max_parallel = max(1, int(os.environ["III_MAX_PARALLEL"]))
+            except ValueError:
+                pass
+        if os.environ.get("III_HEDGE_ATTEMPTS"):
+            try:
+                cfg.hedge_parallel_attempts = max(0, int(os.environ["III_HEDGE_ATTEMPTS"]))
             except ValueError:
                 pass
         if os.environ.get("III_MODELS_URL"):
@@ -876,6 +888,7 @@ class IiiConfig:
                 usque.append(normalized)
         cfg.usque_exits = usque
         cfg.max_parallel = max(1, int(cfg.max_parallel or 1))
+        cfg.hedge_parallel_attempts = max(0, int(cfg.hedge_parallel_attempts or 0))
         cfg.timeout_s = max(5, int(cfg.timeout_s or 300))
         cfg.max_queue = max(0, int(cfg.max_queue if cfg.max_queue is not None else 64))
         cfg.queue_timeout_s = max(0.1, float(cfg.queue_timeout_s or 20.0))
@@ -954,6 +967,7 @@ class IiiConfig:
             "double_layer_script": self.double_layer_script,
             "timeout_s": self.timeout_s,
             "max_parallel": self.max_parallel,
+            "hedge_parallel_attempts": self.hedge_parallel_attempts,
             "direct_first": self.direct_first,
             "direct_cooldown_s": self.direct_cooldown_s,
             "exit_cooldown_s": self.exit_cooldown_s,
@@ -3422,6 +3436,86 @@ class IiiEngine:
         except asyncio.TimeoutError:
             return None, f"timeout after {cfg.timeout_s}s"
 
+    def _hedge_width(self, cfg: IiiConfig, queue: list[str | None]) -> int:
+        """Concurrent attempts for the first direct round (1 = sequential).
+
+        Hedging only applies when the plan holds at least two *proxy* exits:
+        racing needs somewhere to race to, and single-exit plans keep their
+        exact sequential rotation/retry semantics (including the direct
+        route, whose failure drives WARP rotation in the tests and in
+        production).
+        """
+        configured = int(getattr(cfg, "hedge_parallel_attempts", 0) or 0)
+        proxies = sum(1 for item in queue if item is not None)
+        if configured <= 1 or proxies < 2:
+            return 1
+        slots = max(1, int(cfg.max_parallel or 1))
+        return max(1, min(configured, slots, len(queue)))
+
+    async def _hedged_direct_attempts_json(
+        self, cfg: IiiConfig, model_id: str, payload: dict[str, Any],
+        proxies: list[str | None],
+    ) -> tuple[tuple[str | None, dict[str, Any]] | None, list[tuple[str | None, str]], str]:
+        """Race the first ``len(proxies)`` exits; first success wins.
+
+        Each attempt holds one work slot.  Losers are cancelled without
+        recording cooldowns (a cancelled attempt proves nothing about its
+        exit) and without counting as failed attempts.  Returns
+        ``(winner, failures)`` where failures are the completed non-client
+        errors in completion order.
+        """
+        async def attempt(proxy: str | None, sem: asyncio.Semaphore) -> tuple[str | None, dict[str, Any] | None, str]:
+            self.stats["attempts"] += 1
+            self.stats["active"] += 1
+            try:
+                data, error = await self._direct_attempt_json(cfg, model_id, payload, proxy)
+                return proxy, data, error
+            finally:
+                self.stats["active"] -= 1
+                sem.release()
+
+        sem = await self._acquire_slot(cfg)
+        # First attempt runs on the already-acquired slot; the rest acquire
+        # their own (bounded waiting, same as sequential attempts).
+        tasks: list[asyncio.Task[tuple[str | None, dict[str, Any] | None, str]]] = []
+        others_acquired: list[asyncio.Semaphore] = []
+
+        async def attempt_with_slot(proxy: str | None) -> tuple[str | None, dict[str, Any] | None, str]:
+            own = await self._acquire_slot(cfg)
+            others_acquired.append(own)
+            return await attempt(proxy, own)
+
+        first = proxies[0]
+        tasks.append(asyncio.create_task(attempt(first, sem)))
+        for proxy in proxies[1:]:
+            tasks.append(asyncio.create_task(attempt_with_slot(proxy)))
+        winner: tuple[str | None, dict[str, Any]] | None = None
+        failures: list[tuple[str | None, str]] = []
+        client_error = ""
+        try:
+            pending = set(tasks)
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    proxy, data, error = task.result()
+                    if data is not None:
+                        winner = (proxy, data)
+                        break
+                    if _is_client_error_text(error):
+                        client_error = error
+                        failures.append((proxy, error))
+                        continue
+                    failures.append((proxy, error))
+                if winner is not None or client_error:
+                    break
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+        return winner, failures, client_error
+
     # ------------------------------------------------- per-IP quota providers
     def _ip_fallback_key(self, label: str, proxy: str | None) -> str:
         return f"ip:{label}@{_route_key(proxy)}"
@@ -4347,11 +4441,56 @@ class IiiEngine:
         window = max(0.0, float(cfg.limit_retry_window_s or 0.0))
         deadline = time.monotonic() + window
         current_plan: list[str | None] = list(plan)
+        hedge_done = False
         while current_plan:
             round_errors: list[str] = []
             queue: list[str | None] = list(current_plan)
             rotations_left = max(0, int(cfg.rotate_max_per_request if cfg.rotate_max_per_request is not None else 2))
             index = 0
+            # First round only: race the head of the plan concurrently.  The
+            # winner (if any) is returned immediately; completed failures are
+            # then processed exactly like sequential ones (cooldowns,
+            # rotations) for the remaining queue.
+            if not hedge_done:
+                hedge_done = True
+                width = self._hedge_width(cfg, queue)
+                if width > 1:
+                    head = queue[:width]
+                    del queue[:width]
+                    winner, failures, hedged_client = await self._hedged_direct_attempts_json(
+                        cfg, model_id, payload, head,
+                    )
+                    if winner is not None:
+                        proxy, data = winner
+                        self._mark_success(proxy, cfg)
+                        self._clear_quota_breaker()
+                        self.stats["ok"] += 1
+                        data = dict(data)
+                        data["model"] = public_model
+                        if "id" not in data:
+                            data["id"] = "chatcmpl-" + uuid.uuid4().hex[:24]
+                        if "object" not in data:
+                            data["object"] = "chat.completion"
+                        return IiiCompletion(stream=False, data=data, model=public_model)
+                    if hedged_client:
+                        client_error = hedged_client
+                        for fproxy, ferr in failures:
+                            errors.append(f"{fproxy or 'direct'}: {_strip_error_meta(ferr)}")
+                        break
+                    for fproxy, ferr in failures:
+                        retry_after = _limit_wait(ferr, cfg.limit_cooldown_s)
+                        self._mark_failure(cfg, fproxy, ferr, retry_after=retry_after)
+                        errors.append(f"{fproxy or 'direct'}: {_strip_error_meta(ferr)}")
+                        round_errors.append(ferr)
+                        if (
+                            fproxy is not None and rotations_left > 0
+                            and (retry_after is not None or _is_rotation_transport_error(ferr))
+                            and self._rotation_possible(cfg, fproxy)
+                        ):
+                            rotations_left -= 1
+                            rotated = await self._maybe_rotate(cfg, fproxy)
+                            if rotated:
+                                queue.insert(0, rotated)
             while index < len(queue):
                 proxy = queue[index]
                 index += 1
@@ -4489,6 +4628,112 @@ class IiiEngine:
             obj["model"] = public_model
             yield ("chunk", obj)
 
+    async def _hedged_direct_open_stream(
+        self, cfg: IiiConfig, public_model: str, model_id: str, payload: dict[str, Any],
+        proxies: list[str | None],
+    ) -> tuple[tuple[str | None, dict[str, Any], AsyncIterator[tuple[str, Any]], Any, asyncio.Semaphore] | None,
+               list[tuple[str | None, str]], str]:
+        """Race stream opens; the first route to yield a chunk wins.
+
+        Returns ``(winner, failures, client_error)`` where winner is
+        ``(proxy, first_chunk, gen, session, semaphore)`` with the winner's
+        work slot still held (the caller releases it when streaming ends).
+        Every completed attempt returns its own semaphore explicitly, so
+        loser accounting cannot drift.  Losing sessions are closed (killing
+        their curl/worker thread) without recording cooldowns.
+        """
+        async def open_one(proxy: str | None, sem: asyncio.Semaphore) -> tuple[str | None, dict[str, Any] | None, str, Any, Any, asyncio.Semaphore]:
+            self.stats["attempts"] += 1
+            self.stats["active"] += 1
+            body = _direct_body(payload, model_id, stream=True)
+            body_bytes = json.dumps(body, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            session = _DirectStreamSession(cfg, body_bytes, proxy, self._next_identity())
+            gen: Any = None
+            try:
+                session.start()
+                gen = self._direct_stream_events(cfg, session, public_model)
+                async for kind, value in gen:
+                    if kind == "chunk":
+                        return proxy, value, "", gen, session, sem
+                    if kind == "error":
+                        return proxy, None, str(value), gen, session, sem
+                    if kind == "done":
+                        return proxy, None, "empty answer", gen, session, sem
+                return proxy, None, "empty answer", gen, session, sem
+            except BaseException:
+                if gen is not None:
+                    try:
+                        await gen.aclose()
+                    except Exception:
+                        pass
+                try:
+                    await session.aclose()
+                except Exception:
+                    pass
+                self.stats["active"] -= 1
+                sem.release()
+                raise
+
+        async def open_with_slot(proxy: str | None) -> Any:
+            own = await self._acquire_slot(cfg)
+            return await open_one(proxy, own)
+
+        sem0 = await self._acquire_slot(cfg)
+        tasks: list[asyncio.Task] = [asyncio.create_task(open_one(proxies[0], sem0))]
+        for proxy in proxies[1:]:
+            tasks.append(asyncio.create_task(open_with_slot(proxy)))
+
+        winner: tuple[str | None, dict[str, Any], Any, Any, asyncio.Semaphore] | None = None
+        failures: list[tuple[str | None, str]] = []
+        client_error = ""
+        losers: list[tuple[Any, Any, asyncio.Semaphore]] = []
+        try:
+            pending = set(tasks)
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    try:
+                        proxy, chunk, error, gen, session, sem = task.result()
+                    except BaseException:
+                        continue
+                    if chunk is not None:
+                        winner = (proxy, chunk, gen, session, sem)
+                        break
+                    if _is_client_error_text(error):
+                        client_error = error
+                    failures.append((proxy, error))
+                    losers.append((gen, session, sem))
+                if winner is not None or client_error:
+                    break
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                for result in results:
+                    if isinstance(result, BaseException):
+                        continue
+                    _proxy, _chunk, _error, rgen, rsession, rsem = result
+                    if winner is not None and rsession is winner[3]:
+                        continue
+                    losers.append((rgen, rsession, rsem))
+            for gen, session, sem in losers:
+                if gen is not None:
+                    try:
+                        await gen.aclose()
+                    except Exception:
+                        pass
+                try:
+                    await session.aclose()
+                except Exception:
+                    pass
+                self.stats["active"] -= 1
+                sem.release()
+        if winner is not None:
+            return winner, failures, client_error
+        return None, failures, client_error
+
     async def _complete_direct_stream(
         self, cfg: IiiConfig, public_model: str, model_id: str, payload: dict[str, Any],
         plan: list[str | None],
@@ -4498,11 +4743,101 @@ class IiiEngine:
         window = max(0.0, float(cfg.limit_retry_window_s or 0.0))
         deadline = time.monotonic() + window
         current_plan: list[str | None] = list(plan)
+        hedge_done = False
         while current_plan:
             round_errors: list[str] = []
             queue: list[str | None] = list(current_plan)
             rotations_left = max(0, int(cfg.rotate_max_per_request if cfg.rotate_max_per_request is not None else 2))
             index = 0
+            # First round only: race the head of the plan concurrently; the
+            # first route to yield a chunk commits exactly like a sequential
+            # success below.  Completed failures then follow the normal
+            # cooldown/rotation processing for the remaining queue.
+            if not hedge_done:
+                hedge_done = True
+                width = self._hedge_width(cfg, queue)
+                if width > 1:
+                    head = queue[:width]
+                    del queue[:width]
+                    winner, failures, hedged_client = await self._hedged_direct_open_stream(
+                        cfg, public_model, model_id, payload, head,
+                    )
+                    if winner is not None:
+                        proxy, first_chunk, gen, session, sem = winner
+                        self._mark_success(proxy, cfg)
+                        self._clear_quota_breaker()
+                        self.stats["ok"] += 1
+                        assert gen is not None
+                        chunk0 = first_chunk
+                        stream_gen = gen
+                        stream_session = session
+                        released = {"done": False}
+
+                        async def release_direct() -> None:
+                            if released["done"]:
+                                return
+                            released["done"] = True
+                            try:
+                                await stream_gen.aclose()
+                            except Exception:
+                                pass
+                            try:
+                                await stream_session.aclose()
+                            except Exception:
+                                pass
+                            self.stats["active"] -= 1
+                            sem.release()
+
+                        async def sse() -> AsyncIterator[bytes]:
+                            try:
+                                yield _sse_json(chunk0)
+                                stream_error = ""
+                                async for kind, value in stream_gen:
+                                    if kind == "chunk" and isinstance(value, dict):
+                                        yield _sse_json(value)
+                                    elif kind == "error":
+                                        stream_error = str(value)
+                                    elif kind == "done":
+                                        break
+                                if stream_error:
+                                    yield _sse_json({
+                                        "error": {
+                                            "type": "upstream_unavailable",
+                                            "code": "III_STREAM_FAILED",
+                                            "message": stream_error,
+                                        }
+                                    })
+                                else:
+                                    yield b"data: [DONE]\n\n"
+                            finally:
+                                await release_direct()
+
+                        return IiiCompletion(
+                            stream=True,
+                            chunks=_CleanupStream(sse(), release_direct),
+                            model=public_model,
+                        )
+                    if hedged_client:
+                        client_error = hedged_client
+                        for fproxy, ferr in failures:
+                            errors.append(f"{fproxy or 'direct'}: {_strip_error_meta(ferr)}")
+                        break
+                    for fproxy, ferr in failures:
+                        retry_after = _limit_wait(ferr, cfg.limit_cooldown_s)
+                        self._mark_failure(
+                            cfg, fproxy, ferr or "empty answer", retry_after=retry_after,
+                        )
+                        errors.append(f"{fproxy or 'direct'}: {_strip_error_meta(ferr or 'empty answer')}")
+                        round_errors.append(ferr or "empty answer")
+                        if (
+                            fproxy is not None and rotations_left > 0
+                            and (retry_after is not None or _is_rotation_transport_error(ferr))
+                            and self._rotation_possible(cfg, fproxy)
+                        ):
+                            rotations_left -= 1
+                            rotated = await self._maybe_rotate(cfg, fproxy)
+                            if rotated:
+                                queue.insert(0, rotated)
             while index < len(queue):
                 proxy = queue[index]
                 index += 1

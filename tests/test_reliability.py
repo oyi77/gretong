@@ -2183,6 +2183,9 @@ class EgressPoolUpgradeTests(ReliabilityBase, unittest.IsolatedAsyncioTestCase):
                     enabled=True, transport="direct",
                     exits=[f"socks5://127.0.0.1:{socks1.port}", f"socks5://127.0.0.1:{socks2.port}"],
                     include_warp=False, rotate_on_limit=False, direct_first=False,
+                    # This test pins sequential failover order/counts; hedging
+                    # has dedicated tests in test_hedge.py.
+                    hedge_parallel_attempts=0,
                     timeout_s=10, persist_state=False,
                     models_url=base.replace("http://", "https://") + "/v1/models",
                 )
@@ -2219,6 +2222,7 @@ class EgressPoolUpgradeTests(ReliabilityBase, unittest.IsolatedAsyncioTestCase):
             enabled=True, transport="direct",
             exits=[f"socks5://127.0.0.1:{socks1.port}", f"socks5://127.0.0.1:{socks2.port}"],
             include_warp=False, rotate_on_limit=False, direct_first=False,
+            hedge_parallel_attempts=0,
             timeout_s=10, persist_state=False,
             models_url=base.replace("http://", "https://") + "/v1/models",
         )

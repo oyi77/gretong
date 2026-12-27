@@ -250,9 +250,24 @@ def managed_method(name: str) -> dict[str, Any]:
 def _candidate_tool_paths(name: str) -> list[Path]:
     exe = name + (".exe" if os.name == "nt" else "")
     out: list[Path] = []
-    local = os.environ.get("LOCALAPPDATA") or ""
+    # ``LOCALAPPDATA`` belongs to the process owner.  Under LocalSystem (the
+    # NSSM relay service) it points at the system profile, so also check the
+    # desktop profile that owns ``GRETONG_HOME`` (same pattern as
+    # ``curl_impersonate_path`` in iii.py).
+    local_bases: list[str] = []
+    local = (os.environ.get("LOCALAPPDATA") or "").strip()
     if local:
-        deps = Path(local) / "Programs" / "ai.opencode.desktop" / "deps"
+        local_bases.append(local)
+    owner_local = str(home_dir().parent / "AppData" / "Local")
+    if owner_local not in local_bases:
+        local_bases.append(owner_local)
+    user_profile = (os.environ.get("USERPROFILE") or "").strip()
+    if user_profile:
+        candidate = str(Path(user_profile) / "AppData" / "Local")
+        if candidate not in local_bases:
+            local_bases.append(candidate)
+    for base in local_bases:
+        deps = Path(base) / "Programs" / "ai.opencode.desktop" / "deps"
         out.append(deps / name / exe)
         out.append(deps / exe)
     home = home_dir()
@@ -777,6 +792,7 @@ class EgressSupervisor:
         expected_warp_slots: int = DEFAULT_WARP_SLOTS,
         warp_dead_grace_s: float = 30.0,
         warp_rotate_cooldown_s: float = 120.0,
+        warp_rotate_max_failures_s: float = 3600.0,
         unready_grace_s: float = 5.0,
     ) -> None:
         self._load_config = load_config or _default_config
@@ -791,6 +807,7 @@ class EgressSupervisor:
         self._expected_warp_slots = int(expected_warp_slots)
         self._warp_dead_grace_s = max(0.0, float(warp_dead_grace_s))
         self._warp_rotate_cooldown_s = max(0.0, float(warp_rotate_cooldown_s))
+        self._warp_rotate_max_failures_s = max(0.0, float(warp_rotate_max_failures_s))
         self._unready_grace_s = max(0.0, float(unready_grace_s))
         self._lock_file = _FileLock(self._egress_dir() / "supervisor.lock")
         self._thread: threading.Thread | None = None
@@ -805,7 +822,9 @@ class EgressSupervisor:
         self._warp_failures = 0
         self._warp_dead_since: dict[int, float] = {}
         self._warp_rotate_next: dict[int, float] = {}
+        self._warp_rotate_failures: dict[int, int] = {}
         self._warp_rotate_proc: Any = None
+        self._warp_rotate_slot: int = 0
         self._register_failures = 0
         self._register_next_attempt = 0.0
         self._last_state: dict[str, Any] = {}
@@ -1430,6 +1449,7 @@ class EgressSupervisor:
             if up:
                 alive += 1
                 self._warp_dead_since.pop(number, None)
+                self._warp_rotate_failures.pop(number, None)
             elif url:
                 self._warp_dead_since.setdefault(number, now)
             else:
@@ -1437,6 +1457,29 @@ class EgressSupervisor:
             slots.append({"slot": number, "url": url, "up": up})
         warp_alive = self._proc_alive(self._warp_proc)
         rotate_alive = self._proc_alive(self._warp_rotate_proc)
+        if self._warp_rotate_proc is not None and not rotate_alive:
+            # The healer finished without reviving its slot: back off
+            # exponentially (capped) instead of re-running rotate.ps1 every
+            # cooldown window forever.
+            failed_slot = self._warp_rotate_slot
+            self._warp_rotate_proc = None
+            self._warp_rotate_slot = 0
+            if failed_slot:
+                item = next((s for s in slots if int(s["slot"]) == failed_slot), None)
+                if item is not None and not item["up"]:
+                    failures = int(self._warp_rotate_failures.get(failed_slot, 0)) + 1
+                    self._warp_rotate_failures[failed_slot] = failures
+                    delay = min(
+                        self._warp_rotate_max_failures_s,
+                        max(self._warp_rotate_cooldown_s, 0.0) * (2 ** min(failures - 1, 5)),
+                    ) if failures > 0 else self._warp_rotate_cooldown_s
+                    self._warp_rotate_next[failed_slot] = now + max(0.0, float(delay))
+                    self._log(
+                        f"warp slot {failed_slot} rotate did not revive it "
+                        f"(failure {failures}); next attempt in {delay:.0f}s"
+                    )
+                else:
+                    self._warp_rotate_failures.pop(failed_slot, None)
         state: dict[str, Any] = {
             "kind": "warp", "up": alive >= expected, "expected": expected,
             "alive": alive, "slots": slots,
@@ -1482,6 +1525,7 @@ class EgressSupervisor:
                     self._log(f"warp slot {number} rotate start failed: {type(exc).__name__}: {exc}")
                     continue
                 self._warp_rotate_proc = proc
+                self._warp_rotate_slot = number
                 self._warp_rotate_next[number] = now + self._warp_rotate_cooldown_s
                 self._warp_dead_since.pop(number, None)
                 self._log(f"warp slot {number} rotate started pid={getattr(proc, 'pid', 0)} port={port}")

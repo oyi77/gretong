@@ -3256,12 +3256,12 @@ class IiiEngine:
         }
         self._ip_fallback_last_try: dict[str, float] = {}
         self._ip_fallback_cooldowns: dict[str, tuple[float, str]] = {}
-        # Per-account quota circuit breaker (direct transport): when every
-        # exit in a round fails with a limit error, the opencode.ai free
-        # bucket is per-account and a fresh IP cannot clear it.  Remember
-        # when the pool last proved exhausted so later requests skip the
-        # retry window, WARP rotations and the sequential exit sweep, and go
-        # straight to the per-IP providers until the earliest cooldown ends.
+        # Pool-exhaustion circuit breaker (direct transport): when every
+        # exit in a round fails with a limit error, remember when the pool
+        # last proved exhausted so later requests skip the retry window,
+        # WARP rotations and the sequential exit sweep, and go straight to
+        # the per-IP providers until the earliest cooldown ends (then the
+        # primary is probed again).
         self._quota_exhausted_until: float = 0.0
         self._quota_exhausted_reason: str = ""
 
@@ -3269,12 +3269,15 @@ class IiiEngine:
         return cfg.transport != "cli" and not self._custom_attempt
 
     def _quota_breaker_open(self, cfg: IiiConfig) -> bool:
-        """True while the per-account free bucket is proven exhausted.
+        """True while the pool just proved exhausted on every exit.
 
         Set when a full round of direct attempts failed on every exit with
-        account-quota errors; cleared by any direct success, or when the
+        free-limit errors; cleared by any direct success, or when the
         earliest route cooldown expires (the breaker then re-proves itself
-        with one real attempt before falling through again).
+        with one real attempt before falling through again).  This is a
+        latency optimisation only: it skips re-proving exhaustion on every
+        request; when the window passes the primary is probed again, so a
+        per-IP bucket that has recovered is picked up immediately.
         """
         if not bool(getattr(cfg, "include_ip_fallbacks", True)):
             return False
@@ -3307,7 +3310,7 @@ class IiiEngine:
     def _quota_wait_is_futile(self, deadline: float) -> bool:
         """True when no route cooldown can expire inside the retry window.
 
-        Account-quota errors with a short ``Retry-After`` (seconds) are still
+        Free-limit errors with a short ``Retry-After`` (seconds) are still
         worth waiting out inside the window; exhaustion only becomes futile
         to wait through when every cooldown outlasts the remaining window
         (the production case: ~1 h cooldowns vs a 45 s window).
@@ -3346,10 +3349,10 @@ class IiiEngine:
     def _ip_fallback_routes(self, cfg: IiiConfig) -> list[str | None]:
         """Exits for per-IP providers: pinned list, else the pooled exits.
 
-        An exit that is cooling down for opencode.ai (per-account quota) is
-        still a fresh *IP* for a per-IP provider, so routes must NOT be
-        filtered by opencode cooldowns here -- only the provider's own
-        per-exit cooldowns apply.  Ordering follows the pool policy.
+        An exit that is cooling down for opencode.ai is still a fresh *IP*
+        for a per-IP provider, so routes must NOT be filtered by opencode
+        cooldowns here -- only the provider's own per-exit cooldowns apply.
+        Ordering follows the pool policy.
         """
         pinned = [normalize_exit(item) for item in (cfg.ip_fallback_exits or [])]
         pinned = [item for item in pinned if item]
@@ -4139,10 +4142,10 @@ class IiiEngine:
             if not isinstance(request_payload.get("messages"), list):
                 self.stats["failed"] += 1
                 raise IiiError(_encode_error_meta("messages must be a list", status=400, kind="invalid-request"))
-            # Per-account quota circuit breaker: a previous round already
-            # proved every exit exhausted on the account bucket, so skip the
-            # plan/rotation/retry sweep and answer from the per-IP providers
-            # (a fresh IP cannot clear an account quota anyway).
+            # Pool-exhaustion breaker: a previous round already proved every
+            # exit exhausted, so skip the plan/rotation/retry sweep and answer
+            # from the per-IP providers until the earliest cooldown expires
+            # (then the primary is probed again automatically).
             if self._quota_breaker_open(cfg):
                 served = await self._ip_fallback_buffered(
                     cfg, public_model, request_payload, stream,
@@ -4154,8 +4157,8 @@ class IiiEngine:
                 raise self._cooling_error(cfg)
             plan = await self._plan_for_request(cfg)
             if not plan:
-                # Every opencode.ai exit is cooling down (the per-account free
-                # quota is exhausted on all of them): fall through to the
+                # Every opencode.ai exit is cooling down (the free quota is
+                # exhausted on all of them right now): fall through to the
                 # per-IP quota providers before failing the request.
                 served = await self._ip_fallback_buffered(
                     cfg, public_model, request_payload, stream,
@@ -4277,9 +4280,9 @@ class IiiEngine:
                 break
             if window <= 0 or time.monotonic() >= deadline:
                 break
-            # Account-quota exhaustion cannot be cleared by waiting for a
-            # cooldown or rotating to a fresh IP: stop here and let the
-            # breaker send later requests straight to the per-IP providers.
+            # Every exit just answered free-limit and no cooldown can expire
+            # inside the window: stop here and let the breaker send later
+            # requests straight to the per-IP providers.
             if (
                 any(_is_account_quota_error_text(err) for err in round_errors)
                 and self._quota_wait_is_futile(deadline)
@@ -4985,12 +4988,13 @@ def _is_limit_error_text(text: str) -> bool:
 
 
 def _is_account_quota_error_text(text: str) -> bool:
-    """True for opencode.ai per-account free-bucket exhaustion.
+    """True for opencode.ai free-bucket exhaustion errors.
 
-    These errors (``FreeUsageLimitError`` / "Free usage limit reached") are
-    keyed to the signed-in account/token, NOT to the exit IP: every exit
-    answers identically and rotating the IP cannot clear them.  Generic
-    429/rate-limit errors stay transport-scoped (a fresh exit may help).
+    These are the ``FreeUsageLimitError`` / "Free usage limit reached"
+    responses: the exit that produced them is cooling down, and when every
+    exit in the pool answers this way the pool is exhausted right now.
+    Generic 429/rate-limit errors stay transport-scoped (a fresh exit may
+    help them).
     """
     low = str(text or "").lower()
     if "freeusagelimiterror" in low or "free usage limit" in low:

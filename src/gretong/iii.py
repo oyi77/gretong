@@ -3261,9 +3261,13 @@ class IiiEngine:
         # last proved exhausted so later requests skip the retry window,
         # WARP rotations and the sequential exit sweep, and go straight to
         # the per-IP providers until the earliest cooldown ends (then the
-        # primary is probed again).
+        # primary is probed again).  The state is also persisted next to the
+        # route cooldowns (``iii-cooldowns.json``) so the gateway and both
+        # relays share one breaker instead of re-proving exhaustion (and
+        # re-waiting the retry window) independently after every restart.
         self._quota_exhausted_until: float = 0.0
         self._quota_exhausted_reason: str = ""
+        self._quota_breaker_seen: bool = False
 
     def _uses_direct(self, cfg: IiiConfig) -> bool:
         return cfg.transport != "cli" and not self._custom_attempt
@@ -3282,8 +3286,50 @@ class IiiEngine:
         if not bool(getattr(cfg, "include_ip_fallbacks", True)):
             return False
         if self._quota_exhausted_until <= time.time():
+            # Adopt a breaker tripped by another gretong process (gateway /
+            # relay / post-restart) before deciding we are closed.
+            self._adopt_shared_quota_breaker(cfg)
+        if self._quota_exhausted_until <= time.time():
             return False
         return bool(ip_fallback_providers(cfg))
+
+    def _adopt_shared_quota_breaker(self, cfg: IiiConfig) -> None:
+        """Adopt the persisted shared breaker (once per process).
+
+        ``_save_state`` runs at most once per failed attempt, so a process
+        that has not observed the shared file yet cannot tell a fresh local
+        trip from a missing one; adopting once at first lookup (plus on
+        clears, via ``_clear_quota_breaker`` checking the on-disk value) is
+        enough for the gateway/relays to converge on one breaker.
+        """
+        if self._quota_breaker_seen or not getattr(cfg, "persist_state", False):
+            return
+        self._quota_breaker_seen = True
+        persisted = self._read_quota_breaker_file()
+        if persisted is None:
+            return
+        until, reason = persisted
+        if until > time.time() and until > self._quota_exhausted_until:
+            self._quota_exhausted_until = until
+            self._quota_exhausted_reason = reason
+
+    def _read_quota_breaker_file(self) -> tuple[float, str] | None:
+        try:
+            data = json.loads(self._state_path().read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        item = data.get("quota_breaker")
+        if not isinstance(item, dict):
+            return None
+        try:
+            until = float(item.get("until") or 0)
+        except (TypeError, ValueError):
+            return None
+        if until <= 0:
+            return None
+        return until, str(item.get("reason") or "")[:200]
 
     def _trip_quota_breaker(self, cfg: IiiConfig, errors: list[str]) -> None:
         """Open the breaker until the earliest cooling route could recover."""
@@ -3301,11 +3347,22 @@ class IiiEngine:
             if _is_account_quota_error_text(error):
                 self._quota_exhausted_reason = reason[:200]
                 break
+        self._quota_breaker_seen = True
+        self._save_state(cfg)
         self.stats["quota_breaker_hits"] = int(self.stats.get("quota_breaker_hits", 0)) + 1
 
     def _clear_quota_breaker(self) -> None:
+        # A direct success proves the pool is alive again: clear the local
+        # copy and remove the shared entry so other processes stop skipping
+        # the primary.  `_quota_breaker_seen` prevents this process from
+        # immediately re-adopting a stale shared value on the next lookup.
         self._quota_exhausted_until = 0.0
         self._quota_exhausted_reason = ""
+        self._quota_breaker_seen = True
+        try:
+            self._save_state(self.config_loader())
+        except Exception:
+            pass
 
     def _quota_wait_is_futile(self, deadline: float) -> bool:
         """True when no route cooldown can expire inside the retry window.
@@ -3669,9 +3726,49 @@ class IiiEngine:
                     }
                     for key, (until, reason, limit) in merged.items()
                 }
+                # Persist the pool-exhaustion breaker alongside the route
+                # cooldowns so every gretong process sharing this home trips
+                # (and clears) the same breaker.  Rules:
+                # * local open (until > now): wins, written as-is;
+                # * local closed by an explicit clear (``_quota_breaker_seen``
+                #   with until <= now): the shared entry is removed (a direct
+                #   success proved the pool alive) -- unless another process
+                #   re-tripped it to a strictly later window meanwhile;
+                # * local never seen: keep the shared entry, adopt it once.
+                payload: dict[str, Any] = {"cooldowns": active}
+                shared_until, shared_reason = 0.0, ""
+                try:
+                    existing = json.loads(path.read_text(encoding="utf-8"))
+                    if isinstance(existing, dict):
+                        item = existing.get("quota_breaker")
+                        if isinstance(item, dict):
+                            shared_until = float(item.get("until") or 0)
+                            shared_reason = str(item.get("reason") or "")[:200]
+                except Exception:
+                    shared_until, shared_reason = 0.0, ""
+                local_until = float(self._quota_exhausted_until or 0.0)
+                if local_until > now and local_until >= shared_until:
+                    payload["quota_breaker"] = {
+                        "until": round(local_until, 3),
+                        "reason": self._quota_exhausted_reason or "",
+                    }
+                elif self._quota_breaker_seen and local_until <= now:
+                    # This process cleared (or expired) the breaker: drop the
+                    # shared entry so peers stop skipping the primary.  A peer
+                    # that re-tripped later will simply write it again.
+                    pass
+                elif shared_until > now:
+                    payload["quota_breaker"] = {
+                        "until": round(shared_until, 3),
+                        "reason": shared_reason,
+                    }
+                    if shared_until > local_until and not self._quota_breaker_seen:
+                        self._quota_exhausted_until = shared_until
+                        self._quota_exhausted_reason = shared_reason
+                        self._quota_breaker_seen = True
                 fd, tmp = tempfile.mkstemp(prefix=".iii-cd-", suffix=".json", dir=str(path.parent))
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump({"cooldowns": active}, fh, separators=(",", ":"), ensure_ascii=False)
+                    json.dump(payload, fh, separators=(",", ":"), ensure_ascii=False)
                 os.replace(tmp, path)
         except Exception:
             if tmp:

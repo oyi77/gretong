@@ -296,6 +296,44 @@ class IpFallbackCase(unittest.IsolatedAsyncioTestCase):
         cfg.include_ip_fallbacks = False
         self.assertFalse(engine._quota_breaker_open(cfg))
 
+    async def test_quota_breaker_shared_across_processes(self) -> None:
+        from pathlib import Path as _P
+
+        def mk() -> tuple[IiiConfig, IiiEngine]:
+            cfg = self._cfg(persist_state=True)
+            catalog = IiiCatalog(
+                cache_path=_P(self.home) / "store" / "iii-models.json",
+                config_loader=lambda: cfg,
+            )
+            return cfg, IiiEngine(catalog, config_loader=lambda: cfg)
+
+        cfg1, e1 = mk()
+        cfg2, e2 = mk()
+        err = (
+            "Free usage limit reached [iii:status=429;"
+            "retry_after_ms=3600000;kind=provider.free-limit]"
+        )
+        e1._mark_failure(cfg1, None, err, retry_after=3600.0)
+        e1._trip_quota_breaker(cfg1, [err])
+        self.assertTrue(e1._quota_breaker_open(cfg1))
+        # Peer process adopts the persisted breaker without any local trip.
+        self.assertTrue(e2._quota_breaker_open(cfg2))
+        state_file = _P(self.home) / "store" / "iii-cooldowns.json"
+        saved = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertIn("quota_breaker", saved)
+        self.assertGreater(float(saved["quota_breaker"]["until"]), 0.0)
+        # A (simulated) direct success in the peer clears the shared breaker.
+        e2._mark_success(None, cfg2)
+        e2._clear_quota_breaker()
+        self.assertFalse(e2._quota_breaker_open(cfg2))
+        saved = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertNotIn("quota_breaker", saved)
+        # A fresh process after a restart adopts a newly tripped breaker.
+        e1._mark_failure(cfg1, None, err, retry_after=3600.0)
+        e1._trip_quota_breaker(cfg1, [err])
+        _cfg3, e3 = mk()
+        self.assertTrue(e3._quota_breaker_open(_cfg3))
+
     async def test_provider_failure_cools_down_that_exit_pair(self) -> None:
         self.provider.mode = "limit"
         cfg = self._cfg()

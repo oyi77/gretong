@@ -265,6 +265,37 @@ class IpFallbackCase(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(len(self.provider.requests), 1)
 
+    async def test_quota_breaker_skips_exhausted_primary(self) -> None:
+        cfg = self._cfg(limit_retry_window_s=30.0, limit_retry_interval_s=5.0)
+        engine = self._engine(cfg)
+        first = await engine.complete(
+            "@grt/iii/" + BIG,
+            {"messages": [{"role": "user", "content": "first"}]},
+            stream=False,
+        )
+        self.assertIsNotNone(first.data)
+        self.assertEqual(len(self.primary.requests), 1)
+        self.assertEqual(engine.stats["quota_breaker_hits"], 1)
+        self.assertTrue(engine._quota_breaker_open(cfg))
+        status = engine.ip_fallback_status(cfg)
+        self.assertTrue(status["quota_breaker"]["open"])
+        self.assertGreater(status["quota_breaker"]["remaining_s"], 0.0)
+
+        second = await engine.complete(
+            "@grt/iii/" + BIG,
+            {"messages": [{"role": "user", "content": "second"}]},
+            stream=False,
+        )
+        self.assertIsNotNone(second.data)
+        # Breaker open: the exhausted primary was not touched again.
+        self.assertEqual(len(self.primary.requests), 1)
+        self.assertEqual(len(self.provider.requests), 2)
+        self.assertEqual(engine.stats["ip_fallback_ok"], 2)
+
+        # Breaker disabled (no providers): the cooling error surfaces instead.
+        cfg.include_ip_fallbacks = False
+        self.assertFalse(engine._quota_breaker_open(cfg))
+
     async def test_provider_failure_cools_down_that_exit_pair(self) -> None:
         self.provider.mode = "limit"
         cfg = self._cfg()

@@ -332,27 +332,35 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
     switches, but `auto_egress` (default on) makes the supervised Tor/usque
     exits available with no flags; both `transport: "cli"` and
     `auto_egress: false` exclude them.
-  * **Per-IP quota last resort (`ip_fallback`).** Some keyless
-    OpenAI-compatible providers meter their free allowance **per source IP**
-    instead of per account.  With `include_ip_fallbacks` on (default,
-    `III_IP_FALLBACKS=0` disables), once *every* opencode.ai exit has failed
-    (per-account free quota exhausted, transport errors, or all routes
-    cooling down) the engine buffers one attempt through each configured
-    provider in order — built in: Pollinations Classic
-    (`openai-fast`, 1 req/45 s and ≤100 replies/day per IP) and APIsFreeLLM
-    (`free-ai`, 10k req / 10M tokens per day per IP) — each dialled through
-    the pooled local exits (an exit cooling down for opencode.ai is still a
-    fresh IP here), so rotating Psiphon/WARP/Tor/usque multiplies the daily
+  * **Per-account quota circuit breaker + per-IP last resort
+    (`ip_fallback`).** The opencode.ai free bucket is metered **per account**,
+    not per IP: when every exit answers `FreeUsageLimitError`, a fresh IP,
+    a WARP rotation and waiting inside `limit_retry_window_s` cannot clear
+    it.  The engine therefore trips a per-account quota circuit breaker
+    after such a round (until the earliest route cooldown ends) and sends
+    later requests straight to the keyless per-IP providers below, skipping
+    the retry window, rotations and the sequential exit sweep; any direct
+    success (or the cooldown expiring, which re-proves the breaker with one
+    real attempt) closes it.  Keyless OpenAI-compatible providers meter
+    their free allowance **per source IP**: with `include_ip_fallbacks` on
+    (default, `III_IP_FALLBACKS=0` disables), once *every* opencode.ai exit
+    has failed the engine buffers one attempt through each configured
+    provider in order — built in: Pollinations Classic (`openai-fast`,
+    1 req/45 s and ≤100 replies/day per IP) and APIsFreeLLM (`free-ai`,
+    10k req / 10M tokens per day per IP) — each dialled through the pooled
+    local exits (an exit cooling down for opencode.ai is still a fresh IP
+    here), so rotating Psiphon/WARP/Tor/usque multiplies the daily
     allowance.  Providers are throttled by `ip_fallback_min_interval_s`
     (default 45 s) and each provider+exit pair cools down independently on
     `429`/errors; streaming requests are answered from the buffered JSON
     body.  Customise with `ip_fallback_providers`
     (`label|base-url|model[|token]`, `III_IP_FALLBACK_PROVIDERS` `;`-joined),
     pin exits with `ip_fallback_exits` (`III_IP_FALLBACK_EXITS`), and tune
-    `ip_fallback_timeout_s`.  `/health` exposes the `ip_fallback` block.
-    These allowances are small and provider limits change without notice —
-    this tier keeps traffic flowing when the opencode.ai bucket is empty; it
-    does not make any upstream unlimited.
+    `ip_fallback_timeout_s`.  `/health` exposes the `ip_fallback` block
+    (including `quota_breaker` state and hit count).  These allowances are
+    small and provider limits change without notice — this tier keeps
+    traffic flowing when the opencode.ai bucket is empty; it does not make
+    any upstream unlimited.
 * **WARP route rotation on 429.** On quota/limit failures or tunnel/connect
   failures for a rotatable route, the `direct` transport runs the rotation
   script for that route's port (`rotate_on_limit`, default on;

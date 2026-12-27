@@ -3578,6 +3578,10 @@ class IiiEngine:
 
     def ip_fallback_status(self, cfg: IiiConfig) -> dict[str, Any]:
         """Configured per-IP providers, cooldowns and lifetime counters."""
+        # Reflect a breaker tripped by another process even when this one has
+        # not served a direct request since (health-only processes included).
+        if self._quota_exhausted_until <= time.time():
+            self._adopt_shared_quota_breaker(cfg)
         now = time.time()
         providers: list[dict[str, Any]] = []
         for provider in ip_fallback_providers(cfg):

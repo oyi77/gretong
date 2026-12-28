@@ -5,17 +5,6 @@ and free opencode.ai models (served through a stateless HTTP inference bridge
 by default, with the legacy III CLI as an opt-in transport), with a dynamic
 model catalog, an encrypted account pool and an automated account farmer.
 
-This repository is a **clean-room Python reimplementation** of the
-closed-source `gretong` v1.0.3 binary originally published at
-[TkgJamuKeliling/gretong](https://github.com/TkgJamuKeliling/gretong).  It was
-rebuilt from the binary's observable behaviour, its CLI output, HTTP error
-contracts, strings and on-disk store formats.  No original source code was
-available or used.
-
-> **Why Python?**  The original is a Rust binary.  The reimplementation keeps
-> the same CLI, HTTP contract, store layout and farming pipeline in pure Python
-> so it can be audited, modified and run anywhere Python 3.10+ is available.
-
 ## How it works
 
 ```

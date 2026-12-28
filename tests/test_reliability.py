@@ -439,6 +439,49 @@ class RelayFallbackTests(ReliabilityBase, unittest.TestCase):
         finally:
             self._stop(server, thread)
 
+    def test_explicit_iii_model_bypasses_workers_first(self) -> None:
+        self.cfg.fallback_first = True
+        server, thread, port = self._start(lambda proxy, model: [("text", "cli-ok")])
+        base = f"http://127.0.0.1:{port}"
+        try:
+            engine = server.runtime.engine
+            for model in ("@grt/iii/" + BIG, "iii/" + BIG, "opencode/" + BIG, "oc/" + BIG):
+                status, _headers, body = self._http(base + "/v1/chat/completions", {
+                    "model": model, "messages": [{"role": "user", "content": "hi"}],
+                })
+                self.assertEqual(status, 200)
+                self.assertEqual(json.loads(body)["choices"][0]["message"]["content"], "cli-ok")
+            status, _headers, body = self._http(base + "/v1/chat/completions", {
+                "model": "@grt/iii/" + BIG, "messages": [{"role": "user", "content": "hi"}], "stream": True,
+            })
+            self.assertEqual(status, 200)
+            text = body.decode("utf-8")
+            self.assertIn("cli-ok", text)
+            self.assertIn("[DONE]", text)
+            # Workers-first was never invoked for any explicit III model.
+            self.assertEqual(self.received, [])
+            self.assertEqual(engine.stats.get("requests", 0), 5)
+        finally:
+            self._stop(server, thread)
+
+    def test_explicit_iii_error_does_not_fall_back_to_workers(self) -> None:
+        self.cfg.fallback_first = True
+        self.cfg.include_ip_fallbacks = False
+        self.cfg.rotate_on_limit = False
+        server, thread, port = self._start(lambda proxy, model: [("error", LIMIT_META)])
+        base = f"http://127.0.0.1:{port}"
+        try:
+            engine = server.runtime.engine
+            status, _headers, body = self._http(base + "/v1/chat/completions", {
+                "model": "@grt/iii/" + BIG, "messages": [{"role": "user", "content": "hi"}],
+            })
+            self.assertEqual(status, 429)
+            self.assertEqual(json.loads(body)["error"]["code"], "rate_limit_exceeded")
+            self.assertEqual(self.received, [])
+            self.assertEqual(engine.stats.get("requests", 0), 1)
+        finally:
+            self._stop(server, thread)
+
     def test_fallback_models_list_tries_each_until_one_succeeds(self) -> None:
         def respond(handler, body, requests):
             if body.get("model") == "@grt/qwen3.8-27b":

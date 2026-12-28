@@ -645,7 +645,12 @@ gretong-py iii set fallback_first true
 
 `fallback_first` is ignored unless both `fallback_base_url` and at least one
 fallback model are configured.  It applies to `/v1/chat/completions` JSON and
-streaming requests.  Because the Workers pool can answer transiently with
+streaming requests, but **not** to explicit opencode model names: requests
+whose model starts with `@grt/iii/`, `iii/`, `opencode/`, `oc/` (or the
+`@grt/iii` / `iii` root aliases) always go straight to the III engine and never
+fall back to Workers AI, so `@grt/iii/...` keeps its normal breaker and per-IP
+last-resort behaviour even while Workers-first mode is on.  Because the Workers
+pool can answer transiently with
 `429` while another account is cooling or rotating, the relay tries every
 configured fallback model in order, and if the first gateway pass fails and the
 direct III lane also ends in a `429`/`503`, it retries the fallback models once

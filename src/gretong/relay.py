@@ -43,7 +43,7 @@ from urllib.parse import urlsplit
 
 from . import __version__
 from .config import PASSTHROUGH_HEADER, PASSTHROUGH_VALUE, Config
-from .iii import IiiCatalog, IiiConfig, IiiEngine, IiiError, IiiRuntime, classify_iii_error, effective_exits
+from .iii import IiiCatalog, IiiConfig, IiiEngine, IiiError, IiiRuntime, classify_iii_error, effective_exits, is_iii_model
 from .paths import ensure_home, logs_dir
 
 MAX_BODY = 32 * 1024 * 1024
@@ -649,9 +649,13 @@ class RelayHandler(BaseHTTPRequestHandler):
         srv = self.server
         cfg = srv.runtime.catalog.config_loader()
         requested = body.get("model")
+        explicit_iii = is_iii_model(requested)
         fallback_models = relay_fallback_models(cfg)
         fallback_ready = bool((cfg.fallback_base_url or "").strip() and fallback_models)
-        prefer_fallback = bool(cfg.fallback_first and fallback_ready)
+        # An explicit III model (``@grt/iii/...``, ``iii/...``, ``opencode/...``,
+        # ``oc/...``) always goes to the III engine; Workers-first is only for
+        # requests that did not name an opencode model.
+        prefer_fallback = bool(cfg.fallback_first and fallback_ready and not explicit_iii)
         if not srv.runtime.catalog.models() and not prefer_fallback:
             self._json(503, {"error": {"message": "no III models are available", "type": "service_unavailable", "code": "iii_no_models"}})
             return
@@ -706,7 +710,8 @@ class RelayHandler(BaseHTTPRequestHandler):
             # direct lane could not serve either, give the gateway one more
             # try before returning the aggregate III error.
             if (
-                (not tried_fallback or prefer_fallback_failed)
+                not explicit_iii
+                and (not tried_fallback or prefer_fallback_failed)
                 and self._relay_fallback(exc, payload, cfg, stream)
             ):
                 return

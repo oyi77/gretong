@@ -118,7 +118,37 @@ domain cooldowns and burned routes/networks mirror the original binary.
 
 ## Install
 
-Requirements: Python 3.10+, `pip`.
+### One-line installers
+
+Windows (PowerShell, installs the Python package from this repo):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/oyi77/gretong/main/install.ps1 | iex"
+```
+
+Linux / macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/oyi77/gretong/main/install.sh | sh
+```
+
+### Standalone Windows binary (no Python required)
+
+Download the latest release executable and run it:
+
+```powershell
+irm https://github.com/oyi77/gretong/releases/latest/download/gretong-windows-x64.exe -OutFile gretong.exe
+.\gretong.exe start
+```
+
+The same executable is the full CLI (`gretong.exe --help`, `start`, `stop`,
+`status`, `serve`, `relay`, `iii`, ...).  The [releases
+page](https://github.com/oyi77/gretong/releases/latest) also carries the Python
+wheel and source archive.  Python package installs still need Python 3.10+,
+`pip` and `git`; `scripts/build-release.ps1` rebuilds all release artifacts
+locally.
+
+### Manual Python install
 
 ```bash
 pip install "git+https://github.com/oyi77/gretong.git"
@@ -131,10 +161,10 @@ an older Rust `gretong.exe` may already sit earlier on `PATH`; use `gretong-py`
 (with the Python 3.12 install: `py -3.12 -m pip install -e .`) to invoke this
 Python implementation without replacing that binary.
 
-One-line installers live in the repo root:
-
-* Windows: `install.cmd` (calls `install.ps1`)
-* Linux / macOS: `./install.sh`
+The same installer scripts live in the repo root and work from a checkout:
+`install.cmd` (calls `install.ps1`) on Windows and `./install.sh` on Linux /
+macOS.  `install.ps1` and `install.sh` also work as local files outside a
+checkout.
 
 SOCKS5 support for WARP routes (`aiohttp-socks`) is included in the core
 dependencies, so `pip install` already enables SOCKS5 routes; the historical

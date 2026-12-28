@@ -3,5 +3,5 @@
 Clean-room Python reimplementation of gretong v1.0.3.
 """
 
-__version__ = "1.0.3"
+__version__ = "1.0.4"
 APP_NAME = "gretong"

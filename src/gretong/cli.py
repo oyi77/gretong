@@ -12,7 +12,7 @@ from . import __version__, APP_NAME
 from .catalog import Catalog, clean_model_inputs, short_name
 from .combos import combo_public_name
 from .config import Combo, Config
-from .paths import ensure_home, home_dir, logs_dir, proxies_file, store_dir, update_file
+from .paths import ensure_home, home_dir, logs_dir, proxies_file, self_command, store_dir, update_file
 from .prompts import normalize_mode
 
 HELP = f"""gretong {__version__} — local OpenAI-compatible gateway for free-tier models
@@ -831,7 +831,7 @@ def cmd_relay(args: list[str]) -> int:
             out_path.write_text("", encoding="utf-8")
         except OSError:
             pass
-        cmd = [sys.executable, "-m", "gretong", "relay", "--port", str(port), "--host", host]
+        cmd = self_command("relay", "--port", str(port), "--host", host)
         proc = _spawn_detached(cmd, out_path)
         if not _wait_port(port, proc, timeout=25):
             tail = ""

@@ -21,7 +21,7 @@ import aiohttp
 from . import __version__, APP_NAME
 from .paths import ensure_home, update_file
 
-RELEASES_URL = os.environ.get("GRETONG_RELEASES_URL", "https://api.github.com/repos/TkgJamuKeliling/gretong/releases/latest")
+RELEASES_URL = os.environ.get("GRETONG_RELEASES_URL", "https://api.github.com/repos/oyi77/gretong/releases/latest")
 USER_AGENT = f"{APP_NAME}/{__version__}"
 CACHE_TTL_S = 6 * 3600.0
 
@@ -123,6 +123,6 @@ def run_update(check_only: bool = False) -> int:
         return 0
     print(f"gretong {latest_clean} is available (current {current})")
     print("upgrade with:")
-    print("  pip install --upgrade --force-reinstall git+https://github.com/TkgJamuKeliling/gretong.git")
-    print("  (or download the installer from https://github.com/TkgJamuKeliling/gretong/releases/latest)")
+    print("  pip install --upgrade --force-reinstall git+https://github.com/oyi77/gretong.git")
+    print("  (or download the installer from https://github.com/oyi77/gretong/releases/latest)")
     return 0

@@ -3,7 +3,20 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
+
+
+def self_command(*args: str) -> list[str]:
+    """Command line that launches this gretong build as a child process.
+
+    A PyInstaller one-file executable ignores ``-m gretong`` and already *is*
+    the CLI, so pass the subcommand directly; a source install runs through
+    the current Python interpreter's ``-m gretong`` entry point.
+    """
+    if getattr(sys, "frozen", False):
+        return [sys.executable, *args]
+    return [sys.executable, "-m", "gretong", *args]
 
 
 def home_dir() -> Path:

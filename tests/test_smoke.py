@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,7 +22,7 @@ from gretong.combos import ComboRouter, find_combo  # noqa: E402
 from gretong.config import Combo, Config  # noqa: E402
 from gretong.egress import BurnStore, Egress, parse_proxy, route_summary  # noqa: E402
 from gretong.mailbox import MailStore, extract_verification  # noqa: E402
-from gretong.paths import ensure_home  # noqa: E402
+from gretong.paths import ensure_home, self_command  # noqa: E402
 from gretong.prompts import apply_to_messages, directives, normalize_mode  # noqa: E402
 from gretong.redact import redact  # noqa: E402
 from gretong.server import ERROR_ALL_LANES, GatewayError, create_app, openai_to_anthropic, anthropic_to_openai  # noqa: E402
@@ -219,6 +220,15 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(parse_version("v1.0.3"), (1, 0, 3))
         self.assertTrue(is_newer("1.0.4", "1.0.3"))
         self.assertFalse(is_newer("1.0.3", "1.0.3"))
+
+    def test_self_command_source_and_frozen(self) -> None:
+        args = ("serve", "--port", "20999")
+        self.assertEqual(self_command(*args), [sys.executable, "-m", "gretong", *args])
+        sys.frozen = True  # type: ignore[attr-defined]
+        try:
+            self.assertEqual(self_command(*args), [sys.executable, *args])
+        finally:
+            delattr(sys, "frozen")
 
 
 class ConversionTests(BaseCase):

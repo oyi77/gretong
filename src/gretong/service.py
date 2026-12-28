@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import __version__
 from .config import Config
-from .paths import ensure_home, home_dir, logs_dir, pid_file, update_file
+from .paths import ensure_home, home_dir, logs_dir, pid_file, self_command, update_file
 
 
 def read_pid() -> int | None:
@@ -215,7 +215,7 @@ def start(port: int | None = None, quiet: bool = False) -> int:
         out_path.write_text("", encoding="utf-8")
     except OSError:
         pass
-    cmd = [sys.executable, "-m", "gretong", "serve", "--port", str(cfg.port)]
+    cmd = self_command("serve", "--port", str(cfg.port))
     proc = _spawn_detached(cmd, out_path)
     if not _wait_port(cfg.port, proc):
         tail = ""

@@ -1,0 +1,37 @@
+{
+  "key": {
+    "file": "key.wav",
+    "seconds": 0.09,
+    "hit_ms": 0.688
+  },
+  "whoosh": {
+    "file": "whoosh.wav",
+    "seconds": 0.58,
+    "hit_ms": 180.229
+  },
+  "ping": {
+    "file": "ping.wav",
+    "seconds": 0.8,
+    "hit_ms": 9.271
+  },
+  "success": {
+    "file": "success.wav",
+    "seconds": 1.45,
+    "hit_ms": 156.875
+  },
+  "thump": {
+    "file": "thump.wav",
+    "seconds": 0.62,
+    "hit_ms": 8.583
+  },
+  "rise": {
+    "file": "rise.wav",
+    "seconds": 0.98,
+    "hit_ms": 821.188
+  },
+  "resolve": {
+    "file": "resolve.wav",
+    "seconds": 2.8,
+    "hit_ms": 691.583
+  }
+}

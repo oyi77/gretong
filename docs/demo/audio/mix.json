@@ -1,0 +1,26 @@
+{
+  "picture_frames": 2232,
+  "fps": 60,
+  "duration_s": 37.2,
+  "bed": "audio/score.wav",
+  "target_lufs": -14.5,
+  "max_peak_dbtp": -1.0,
+  "cues": 150,
+  "ducks": [
+    {
+      "frame": 1188,
+      "lead_s": 0.14,
+      "recovery_s": 0.55,
+      "dip_db": 2.5
+    },
+    {
+      "frame": 2040,
+      "lead_s": 0.25,
+      "recovery_s": 0.85,
+      "dip_db": 2.0
+    }
+  ],
+  "true_peak_dbtp": -1.8,
+  "trim_db": 0.0,
+  "attempts": 1
+}

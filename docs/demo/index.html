@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gretong — quickstart demo (editable Canvas source)</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: #06090d; color: #f2eee5;
+    font-family: "Segoe UI", system-ui, sans-serif; }
+  #app { max-width: 1280px; margin: 0 auto; padding: 24px 18px 32px; }
+  #frameWrap { position: relative; width: 100%; aspect-ratio: 16 / 9;
+    border-radius: 16px; overflow: hidden; background: #080c11;
+    box-shadow: 0 24px 80px rgba(0,0,0,.55); }
+  #stage { display: block; width: 100%; height: 100%; }
+  #controls { display: flex; align-items: center; gap: 12px; margin-top: 14px; }
+  button { border: 1px solid rgba(124,232,192,.35); background: rgba(124,232,192,.08);
+    color: #7ce8c0; font: 600 14px/1 "Segoe UI", sans-serif; padding: 10px 16px;
+    border-radius: 999px; cursor: pointer; min-width: 76px; }
+  button:hover { background: rgba(124,232,192,.16); }
+  input[type=range] { flex: 1; accent-color: #7ce8c0; }
+  #clock { font: 13px/1 Consolas, monospace; color: #8b98a6; min-width: 112px; text-align: right; }
+  .note { margin: 12px 2px 0; color: #8391a0; font-size: 13px; line-height: 1.5; }
+  code { font-family: Consolas, monospace; color: #c4cdd6; }
+  body.render #controls, body.render .note { display: none; }
+  body.render { background: #080c11; }
+  body.render #app { max-width: none; padding: 0; }
+  body.render #frameWrap { border-radius: 0; box-shadow: none; }
+  body.render #stage { width: 1920px; height: 1080px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="frameWrap">
+    <canvas id="stage" width="1920" height="1080" aria-label="gretong quickstart demo film"></canvas>
+  </div>
+  <div id="controls">
+    <button id="playBtn" type="button" aria-label="Play or pause">Play</button>
+    <input id="scrub" type="range" min="0" max="1" step="0.001" value="0" aria-label="Seek">
+    <span id="clock">0.0 / 0.0 s</span>
+  </div>
+  <p class="note">Editable Canvas source for the gretong demo film. Open via a local web server
+    for the preview button and sound; the final film lives at
+    <code>docs/demo/gretong-demo.mp4</code>. Render frame-exactly with Cinetic Studio's
+    <code>canvas_movie.py</code> (see <code>docs/demo/README.md</code>).</p>
+</div>
+<audio id="previewAudio" preload="none"></audio>
+<script src="js/core.js"></script>
+<script src="js/scenes-a.js"></script>
+<script src="js/scenes-b.js"></script>
+<script src="js/scenes-c.js"></script>
+<script src="js/main.js"></script>
+</body>
+</html>

@@ -52,10 +52,11 @@ workspace, agent prompt, session or CLI involved:
 ```
   @grt/iii/<id> ──▶ III engine (async)
                       │  dynamic catalog (store/iii-models.json)
-                      │  direct first, then HTTP/SOCKS5 exits round-robin
+                      │  pooled HTTP/SOCKS5 exits (round-robin/sticky/random)
                       │  per-route cooldowns + async liveness/protocol probes
-                      │  WARP/Tor/usque exits (auto-supervised)
-                      │  rotate-and-retry on 429
+                      │  WARP/Tor/usque exits (auto-supervised, zero-config)
+                      │  hedged first round + rotate-and-retry on 429
+                      │  pool-exhaustion breaker -> per-IP last resort
                       ▼
                 POST https://opencode.ai/inference/openai/v1/chat/completions
                   Authorization: Bearer public
@@ -340,16 +341,19 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
     plan holds at least two proxy exits; rotations and the limit-retry window
     stay sequential.  Set `hedge_parallel_attempts` (or
     `III_HEDGE_ATTEMPTS`) to `0`/`1` for the legacy sequential sweep.
-  * **Per-account quota circuit breaker + per-IP last resort
-    (`ip_fallback`).** The opencode.ai free bucket is metered **per account**,
-    not per IP: when every exit answers `FreeUsageLimitError`, a fresh IP,
-    a WARP rotation and waiting inside `limit_retry_window_s` cannot clear
-    it.  The engine therefore trips a per-account quota circuit breaker
-    after such a round (until the earliest route cooldown ends) and sends
-    later requests straight to the keyless per-IP providers below, skipping
-    the retry window, rotations and the sequential exit sweep; any direct
-    success (or the cooldown expiring, which re-proves the breaker with one
-    real attempt) closes it.  Keyless OpenAI-compatible providers meter
+  * **Pool-exhaustion circuit breaker + per-IP last resort
+    (`ip_fallback`).** When every exit in a round answers
+    `FreeUsageLimitError` and no route cooldown can expire inside
+    `limit_retry_window_s`, re-proving exhaustion on every request only
+    adds latency.  The engine therefore trips a pool-exhaustion circuit
+    breaker after such a round (until the earliest route cooldown ends)
+    and sends later requests straight to the keyless per-IP providers
+    below, skipping the retry window, rotations and the exit sweep; any
+    direct success (or the cooldown expiring, which re-proves the breaker
+    with one real attempt) closes it.  The breaker state is persisted in
+    `store/iii-cooldowns.json`, so the gateway and both relays share one
+    breaker and adopt each other's trips/clears without re-proving.
+    Keyless OpenAI-compatible providers meter
     their free allowance **per source IP**: with `include_ip_fallbacks` on
     (default, `III_IP_FALLBACKS=0` disables), once *every* opencode.ai exit
     has failed the engine buffers one attempt through each configured
@@ -466,9 +470,10 @@ gretong relay sync-nine-router [--db PATH] [--combo NAME] [--prefix P]
   * WARP rotation remains best-effort and shared WARP IPs can still be
     rate-limited; none of these options can bypass an upstream free bucket
     that is exhausted on every egress.  `/health` exposes `auto_egress`
-    (supervisor state), `exit_pool`, `identity`, `limit_retry`,
-    `double_layer_script` and `rotation` blocks, and engine stats include
-    `limit_retries`.
+    (supervisor state), `ip_fallback` (per-IP providers + `quota_breaker`),
+    `exit_pool`, `identity`, `limit_retry`, `double_layer_script` and
+    `rotation` blocks, and engine stats include `limit_retries`,
+    `quota_breaker_hits`, `ip_fallback_attempts` and `ip_fallback_ok`.
 * **Gateway fallback.** `iii_fallback_models` in `store/config.json`
   (`GRETONG_III_FALLBACK`, comma-separated) lists Workers AI `@grt/...` models
   that `Gateway.execute` tries automatically when every III attempt fails

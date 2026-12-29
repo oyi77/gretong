@@ -13,9 +13,6 @@ for **[gretong-demo.mp4](docs/demo/gretong-demo.mp4)** with the original score a
 sound design — install, start, send an OpenAI-compatible request, run the relay,
 and stop. [Poster](docs/demo/poster.png) · [source, storyboard and rebuild steps](docs/demo/).
 
-> GitHub strips `autoplay`/`loop` from Markdown video tags, so the README embeds a
-> GIF rendered from the film to autoplay inline; the MP4 link carries the audio.
-
 ## Install
 
 ### Windows standalone binary (no Python needed)

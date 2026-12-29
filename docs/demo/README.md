@@ -1,8 +1,15 @@
 # gretong quickstart demo film
 
-[![Watch the demo](poster.png)](gretong-demo.mp4)
+[![Silent autoplay preview of the gretong demo](gretong-demo-autoplay.gif)](gretong-demo.mp4)
 
-**[Play `gretong-demo.mp4`](gretong-demo.mp4)** — 37.2 s · 1920×1080 · 60 fps · H.264 + stereo AAC.
+The GIF above autoplays and loops the full film silently (1152×648, 20 fps, 7.6 MB,
+under GitHub's 10 MB image cap). Click it for **[`gretong-demo.mp4`](gretong-demo.mp4)**
+— 37.2 s · 1920×1080 · 60 fps · H.264 + stereo AAC, with the original score — or
+open the [poster](poster.png).
+
+GitHub strips `autoplay`/`loop` from Markdown `<video>` tags and its CSP blocks
+repository-hosted `<video>` sources, so a silent GIF rendered from the delivered
+film is the reliable inline autoplay path on GitHub and package indexes.
 
 A short, mute-readable tutorial that follows one request from downloading the
 standalone Windows executable to a `"200 OK"` answer and the optional 9Router
@@ -59,6 +66,7 @@ temporary home and port. For clarity and privacy:
 | `audio/` | `score.wav`, effects (`key`, `ping`, `thump`, `rise`, `whoosh`, `success`, `resolve`), `cues.json`, `cue-sheet.md`, `mix.json`, `score-spec.json`, `preview-mix.m4a` |
 | `proof/` | Stills sampled from the source at key frames (`hook-100`, `install-364`, `install-520`, `start-756`, `request-1284`, `relay-1720`, `stop-1982`, `end-2156`) |
 | `gretong-demo.mp4`, `poster.png` | Delivered film and README poster frame (frame 1284) |
+| `gretong-demo-autoplay.gif` | Silent looping README autoplay preview rendered from the delivered film (1152×648, 20 fps, 128-colour palette, 7.6 MB) |
 
 The film was authored with [Cinetic Studio](https://github.com/Leonxlnx/cinetic)
 (`canvas_movie.py` frame-exact Canvas renderer, `stage.py` mix + two-pass
@@ -99,7 +107,8 @@ $cinetic = "$env:TEMP\cinetic-skill-repo\skills\cinetic-studio"
 & $py "$cinetic\scripts\canvas_movie.py" docs\demo\index.html `
   --channel chrome --movie docs\demo\picture-silent.mp4 --samples 1 --threads 4
 
-# 3. cue, mix, normalize to -14.5 LUFS, true peak <= -1 dBTP, and mux
+# 3. cue, mix, normalize to -14.5 LUFS, true peak <= -1 dBTP, mux, and build
+#    audio/preview-mix.m4a + docs/demo/gretong-demo-autoplay.gif
 & $py docs\demo\tools\finish_demo.py --picture docs\demo\picture-silent.mp4 `
   --cinetic $cinetic --force
 
@@ -148,6 +157,10 @@ mix record. On a machine without a Cinetic checkout, pass `--cinetic` or set
 - **Preview player:** checked in Chrome from a local file/HTTP origin — Play,
   Pause, scrub, and audio sync against `audio/preview-mix.m4a` work with no
   console errors.
+- **Autoplay preview:** `gretong-demo-autoplay.gif` is rendered from the final
+  MP4 (1152×648, 20 fps, 744 frames, 37.2 s, 128-colour per-frame-diff palette
+  with bayer dithering, infinite loop, no audio); verified animating and looping
+  in Chrome, 7.6 MB (under GitHub's 10 MB image limit).
 - **Rebuild time:** about 5¼ minutes for the 2232-frame Canvas render on the
   build machine (Chrome headless, H.264 CRF 15).
 

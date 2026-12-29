@@ -22,5 +22,16 @@
   ],
   "true_peak_dbtp": -1.8,
   "trim_db": 0.0,
-  "attempts": 1
+  "attempts": 1,
+  "autoplay_preview": {
+    "file": "gretong-demo-autoplay.gif",
+    "width": 1152,
+    "height": 648,
+    "fps": 20,
+    "colors": 128,
+    "palette": "palettegen stats_mode=diff + paletteuse bayer dither (rectangle diff)",
+    "loop": 0,
+    "audio": false,
+    "bytes": 7610605
+  }
 }

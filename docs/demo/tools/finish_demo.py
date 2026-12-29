@@ -26,6 +26,9 @@ FPS = 60
 FRAMES = 2232
 SECONDS = FRAMES / FPS  # 37.2 s
 OUTPUT = ROOT / "gretong-demo.mp4"
+AUTOPLAY = ROOT / "gretong-demo-autoplay.gif"  # silent looping README preview
+AUTOPLAY_W, AUTOPLAY_H, AUTOPLAY_FPS = 1152, 648, 20
+AUTOPLAY_COLORS = 128
 
 # Mirrors the typing spans in docs/demo/js/scenes-*.js (scene-local frames).
 INSTALL = 144
@@ -190,6 +193,46 @@ def build_cues(stage, effects: dict) -> list:
     return cues
 
 
+def make_autoplay(film: Path) -> dict:
+    """Make the silent looping GIF that autoplays in the GitHub README.
+
+    GitHub strips ``autoplay``/``loop`` from Markdown <video> tags and its CSP
+    blocks repo-hosted ``<video>`` sources, so an animated image is the reliable
+    inline autoplay path on GitHub (and package indexes). The GIF is generated
+    from the delivered film, with a 128-colour per-frame-diff palette and bayer
+    dithering so flat UI colours and text stay clean, and stays under GitHub's
+    10 MB image limit. Clicking it opens the full 37.2 s MP4 with sound.
+    """
+    fc = (
+        f"[0:v]fps={AUTOPLAY_FPS},scale={AUTOPLAY_W}:{AUTOPLAY_H}:flags=lanczos,"
+        "split[a][b];"
+        f"[a]palettegen=max_colors={AUTOPLAY_COLORS}:stats_mode=diff:"
+        "reserve_transparent=0[p];"
+        "[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle"
+    )
+    subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-v", "error", "-y", "-i", str(film), "-an",
+            "-filter_complex", fc, "-loop", "0", str(AUTOPLAY),
+        ],
+        check=True,
+    )
+    size = AUTOPLAY.stat().st_size
+    if size > 10_000_000:
+        raise SystemExit(f"Autoplay GIF is {size} bytes; GitHub's image cap is 10 MB.")
+    return {
+        "file": AUTOPLAY.name,
+        "width": AUTOPLAY_W,
+        "height": AUTOPLAY_H,
+        "fps": AUTOPLAY_FPS,
+        "colors": AUTOPLAY_COLORS,
+        "palette": "palettegen stats_mode=diff + paletteuse bayer dither (rectangle diff)",
+        "loop": 0,
+        "audio": False,
+        "bytes": size,
+    }
+
+
 def write_cue_sheet(cues: list, info: dict) -> None:
     lines = [
         "# gretong demo film — sound design cue sheet",
@@ -290,7 +333,7 @@ def main() -> int:
     log_path = AUDIO / "cues.json"
     mix_path = AUDIO / "mix.json"
     preview_path = AUDIO / "preview-mix.m4a"
-    derived = [output, log_path, mix_path, preview_path, AUDIO / "cue-sheet.md"]
+    derived = [output, log_path, mix_path, preview_path, AUTOPLAY, AUDIO / "cue-sheet.md"]
     if args.force:
         for p in derived:
             if p.exists():
@@ -311,6 +354,8 @@ def main() -> int:
          "-movflags", "+faststart", str(preview_path)],
         check=True,
     )
+    autoplay = make_autoplay(output)
+    print(f"autoplay preview: {AUTOPLAY.name} ({autoplay['bytes'] / 1e6:.2f} MB GIF)")
 
     result = {
         "picture_frames": FRAMES,
@@ -324,6 +369,7 @@ def main() -> int:
             {"frame": f, "lead_s": l, "recovery_s": r, "dip_db": d}
             for f, l, r, d in ducks
         ],
+        "autoplay_preview": autoplay,
         **info,
     }
     mix_path.write_text(json.dumps(result, indent=2), encoding="utf-8")

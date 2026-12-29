@@ -6,11 +6,15 @@ pool, auto-farming, zero-config egress management, and a standalone relay for 9R
 
 ## Demo
 
-[![Watch the gretong demo](docs/demo/poster.png)](docs/demo/gretong-demo.mp4)
+[![gretong demo — silent 37-second autoplay preview; click to open the video with sound](docs/demo/gretong-demo-autoplay.gif)](docs/demo/gretong-demo.mp4)
 
-[Download / play the 37-second demo video](docs/demo/gretong-demo.mp4) — install, start,
-send an OpenAI-compatible request, run the relay, and stop. Mute-friendly, with
-an original score; source and storyboard in [docs/demo/](docs/demo/).
+Silent autoplay preview of the full 37-second film (loops; mute-friendly). Click it
+for **[gretong-demo.mp4](docs/demo/gretong-demo.mp4)** with the original score and
+sound design — install, start, send an OpenAI-compatible request, run the relay,
+and stop. [Poster](docs/demo/poster.png) · [source, storyboard and rebuild steps](docs/demo/).
+
+> GitHub strips `autoplay`/`loop` from Markdown video tags, so the README embeds a
+> GIF rendered from the film to autoplay inline; the MP4 link carries the audio.
 
 ## Install
 

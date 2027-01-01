@@ -49,6 +49,7 @@ Environment:
   GRETONG_HOME               home directory (default: ~/.gretong)
   GRETONG_PROXIES            comma-separated proxy URLs for farming
   GRETONG_BROWSER            path to chrome / edge / brave / chromium
+  GRETONG_BROWSER_HEADFUL=1  show the farmer browser window (default headless)
   GRETONG_UA_VANILLA         use a vanilla Chrome user agent
   GRETONG_ROTATE_SCRIPT      script that rotates WARP endpoints
   GRETONG_UPSTREAM_BASE      override the inference API base URL

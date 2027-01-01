@@ -46,10 +46,11 @@ outside the gretong home; `sync-nine-router` writes timestamped
 | `GRETONG_HOME` | home directory (default `~/.gretong`) |
 | `GRETONG_PROXIES` | comma-separated proxy URLs for farming (first priority) |
 | `GRETONG_BROWSER` | path to chrome / msedge / brave / chromium |
-| `GRETONG_BROWSER_HEADLESS` | set `1` to run the farmer browser headless (default: headful) |
-| `GRETONG_BROWSER_WINDOW_POS` | browser window position (default `80,80`) |
-| `GRETONG_BROWSER_WINDOW_SIZE` | browser window size (default `1280,1000`) |
-| `GRETONG_UA_VANILLA` | if set, use a regular Chrome UA string |
+| `GRETONG_BROWSER_HEADLESS` | farmer browser mode; headless (`--headless=new`) is the default, set `0` to show the window while debugging a challenge |
+| `GRETONG_BROWSER_HEADFUL` | set `1` as an alias for `GRETONG_BROWSER_HEADLESS=0` (visible browser window) |
+| `GRETONG_BROWSER_WINDOW_POS` | headful browser window position (default `80,80`) |
+| `GRETONG_BROWSER_WINDOW_SIZE` | browser viewport/window size (default `1280,1000`) |
+| `GRETONG_UA_VANILLA` | if set, use a regular Chrome UA string (headless mode always sends a regular Chrome UA, never `HeadlessChrome`) |
 | `GRETONG_UA_VERSION` | Chrome major version used in the optional UA override (default `131.0.0.0`) |
 | `GRETONG_PROBE_URLS` | comma-separated fallback IP probe URLs for farming |
 | `GRETONG_PROBE_ATTEMPTS` | token probe attempts per farmed account (default `3`) |

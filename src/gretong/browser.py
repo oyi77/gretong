@@ -8,9 +8,10 @@ talks to it exclusively through the CDP websocket:
     Page.enable, Runtime.enable, Network.enable
     Page.navigate, Runtime.evaluate, Network.getResponseBody, ...
 
-No Selenium/Playwright dependency is required.  Chromium runs headful by
-default because Cloudflare's challenge widgets never clear in
-``--headless=new``; set ``GRETONG_BROWSER_HEADLESS=1`` to opt into headless.
+No Selenium/Playwright dependency is required.  Chromium runs headless
+(``--headless=new``) by default so the background farmer never opens windows on
+the desktop; set ``GRETONG_BROWSER_HEADFUL=1`` (or
+``GRETONG_BROWSER_HEADLESS=0``) to watch a session when debugging a challenge.
 The stealth init script disables ``AutomationControlled`` / navigator.webdriver
 and records dashboard API traffic via a ``fetch``/XHR hook.
 """
@@ -177,7 +178,14 @@ def find_browser() -> Path | None:
 
 
 def _headless_enabled() -> bool:
-    return os.environ.get("GRETONG_BROWSER_HEADLESS", "").strip().lower() in ("1", "true", "yes", "on")
+    """Headless is the default; either env var can opt into a visible browser."""
+    headful = os.environ.get("GRETONG_BROWSER_HEADFUL", "").strip().lower()
+    if headful in ("1", "true", "yes", "on"):
+        return False
+    raw = os.environ.get("GRETONG_BROWSER_HEADLESS", "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return True
 
 
 def _normalize_proxy(proxy: str | None) -> str | None:
@@ -192,6 +200,41 @@ def _normalize_proxy(proxy: str | None) -> str | None:
     elif lower.startswith("socks4a://"):
         raw = "socks4://" + raw.split("://", 1)[1]
     return raw
+
+
+def _browser_version(executable: Path | None) -> str:
+    """Best-effort Chrome version for a vanilla UA (never ``HeadlessChrome``)."""
+    env_version = os.environ.get("GRETONG_UA_VERSION", "").strip()
+    if env_version:
+        return env_version
+    if executable is not None:
+        try:
+            # Chrome's Application dir keeps one numeric version directory per
+            # installed build next to chrome.exe; pick the newest.
+            found: list[tuple[int, ...]] = []
+            for child in Path(executable).parent.iterdir():
+                if child.is_dir() and re.fullmatch(r"\d+(?:\.\d+){1,3}", child.name):
+                    found.append(tuple(int(part) for part in child.name.split(".")))
+            if found:
+                parts = list(max(found)) + [0, 0, 0, 0]
+                return ".".join(str(part) for part in parts[:4])
+        except OSError:
+            pass
+        try:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform.startswith("win") else 0
+            out = subprocess.run(
+                [str(executable), "--version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                creationflags=flags,
+            )
+            match = re.search(r"\d+\.\d+\.\d+\.\d+", f"{out.stdout or ''}\n{out.stderr or ''}")
+            if match:
+                return match.group(0)
+        except Exception:
+            pass
+    return "131.0.0.0"
 
 
 def vanilla_ua(chrome_version: str = "131.0.0.0", platform: str | None = None) -> str:
@@ -429,18 +472,23 @@ class Browser:
             profile = self._tmp_profile
         profile.mkdir(parents=True, exist_ok=True)
         cmd = [str(self.executable), *LAUNCH_FLAGS]
-        if _headless_enabled():
-            cmd.append("--headless=new")
+        headless = _headless_enabled()
+        if headless:
+            cmd += ["--headless=new", "--mute-audio", "--hide-scrollbars"]
         pos = os.environ.get("GRETONG_BROWSER_WINDOW_POS", "80,80").strip() or "80,80"
         size = os.environ.get("GRETONG_BROWSER_WINDOW_SIZE", "1280,1000").strip() or "1280,1000"
-        cmd += [f"--window-position={pos}", f"--window-size={size}", "--remote-debugging-port=0", f"--user-data-dir={profile}"]
+        if headless:
+            cmd += [f"--window-size={size}", "--remote-debugging-port=0", f"--user-data-dir={profile}"]
+        else:
+            cmd += [f"--window-position={pos}", f"--window-size={size}", "--remote-debugging-port=0", f"--user-data-dir={profile}"]
         proxy = _normalize_proxy(self.proxy)
         if proxy:
             cmd.append(f"--proxy-server={proxy}")
         ua_flag = os.environ.get("GRETONG_UA_VANILLA", "").strip().lower()
-        if ua_flag and ua_flag not in ("0", "false", "no", "off"):
-            version = os.environ.get("GRETONG_UA_VERSION", "").strip() or "131.0.0.0"
-            cmd.append(f"--user-agent={vanilla_ua(version)}")
+        # Headless Chrome advertises "HeadlessChrome" unless overridden, which
+        # bot checks reject immediately; always send a regular Chrome UA there.
+        if headless or (ua_flag and ua_flag not in ("0", "false", "no", "off")):
+            cmd.append(f"--user-agent={vanilla_ua(_browser_version(self.executable))}")
         return cmd
 
     async def __aenter__(self) -> "Browser":

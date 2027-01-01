@@ -79,11 +79,12 @@ gateway is up and the pool has fewer healthy accounts than the target (4):
    (`tempmailkey.com` is keyless and its `.com` domains are accepted by
    Cloudflare), skipping providers/domains that are cooled; a refused domain is
    cooled and the next domain is tried.
-3. Launch Chrome/Edge/Brave/Brave **headful** (set
-   `GRETONG_BROWSER_HEADLESS=1` for headless) with a throwaway per-run profile
-   (`browser/slot-N-<hex>`) so the Cloudflare sign-up never inherits an old
-   session.  The profile is deleted after the run, and Chrome is always killed
-   as a process tree.
+3. Launch Chrome/Edge/Brave/Chromium **headless** (`--headless=new`) by default
+   so the background farmer never pops windows; set `GRETONG_BROWSER_HEADFUL=1`
+   (or `GRETONG_BROWSER_HEADLESS=0`) to watch a session interactively.  Every run
+   gets a throwaway profile (`browser/slot-N-<hex>`) so the Cloudflare sign-up
+   never inherits an old session.  The profile is deleted after the run, and
+   Chrome is always killed as a process tree.
 4. Drive the Cloudflare dashboard sign-up page over CDP with trusted input:
    `Input.insertText` for the form, trusted mouse events for the Turnstile
    widget and submit button.  A sign-up refusal (`429`/error body) burns the
@@ -237,8 +238,10 @@ Known differences / limits:
 * The browser sign-up flow drives the live Cloudflare anti-bot page and
   Turnstile with trusted CDP input.  It works when the exit route, the
   mailbox domain, the installed Chrome version and Cloudflare's current
-  sign-up UI cooperate (tempmailkey `.com` domains and a headful browser are
-  the tested happy path), but it remains an arms race: a proxy that is down,
+  sign-up UI cooperate (tempmailkey `.com` domains and a browser that can
+  clear Turnstile are the tested happy path; the farmer runs headless by
+  default, with `GRETONG_BROWSER_HEADFUL=1` available for debugging), but it
+  remains an arms race: a proxy that is down,
   a domain refused by Cloudflare or a UI change can still make a round fail.
   The closed-source binary behaves the same way; this repo does not bundle any
   solver or bypass credential.  Failures are classified and parked/burned so

@@ -329,17 +329,39 @@ class UpstreamStreamTests(HomeMixin, unittest.IsolatedAsyncioTestCase):
 
 
 class BrowserFixTests(BaseCase):
-    def test_headful_default_and_proxy_normalization(self) -> None:
+    def test_headless_default_opt_out_and_proxy_normalization(self) -> None:
         exe = self.home / "chrome.exe"
         exe.write_bytes(b"")
-        os.environ.pop("GRETONG_BROWSER_HEADLESS", None)
-        browser = br.Browser(self.home / "profile", proxy="socks5h://127.0.0.1:57476", executable=exe)
-        cmd = browser._build_command()
-        self.assertIn("--proxy-server=socks5://127.0.0.1:57476", cmd)
-        self.assertNotIn("--headless=new", cmd)
-        self.assertFalse(br._headless_enabled())
-        os.environ["GRETONG_BROWSER_HEADLESS"] = "1"
-        self.assertIn("--headless=new", br.Browser(self.home / "p2", executable=exe)._build_command())
+        saved = {k: os.environ.get(k) for k in ("GRETONG_BROWSER_HEADLESS", "GRETONG_BROWSER_HEADFUL")}
+        try:
+            os.environ.pop("GRETONG_BROWSER_HEADLESS", None)
+            os.environ.pop("GRETONG_BROWSER_HEADFUL", None)
+            browser = br.Browser(self.home / "profile", proxy="socks5h://127.0.0.1:57476", executable=exe)
+            cmd = browser._build_command()
+            self.assertIn("--proxy-server=socks5://127.0.0.1:57476", cmd)
+            self.assertIn("--headless=new", cmd)
+            ua = [arg for arg in cmd if arg.startswith("--user-agent=")]
+            self.assertEqual(len(ua), 1)
+            self.assertNotIn("HeadlessChrome", ua[0])
+            self.assertTrue(ua[0].startswith("--user-agent=Mozilla/5.0"))
+            self.assertTrue(br._headless_enabled())
+            # Explicit headless values stay headless.
+            os.environ["GRETONG_BROWSER_HEADLESS"] = "1"
+            self.assertIn("--headless=new", br.Browser(self.home / "p2", executable=exe)._build_command())
+            # Opt out for a visible debugging session.
+            os.environ["GRETONG_BROWSER_HEADLESS"] = "0"
+            cmd = br.Browser(self.home / "p3", executable=exe)._build_command()
+            self.assertNotIn("--headless=new", cmd)
+            self.assertFalse(br._headless_enabled())
+            os.environ.pop("GRETONG_BROWSER_HEADLESS", None)
+            os.environ["GRETONG_BROWSER_HEADFUL"] = "1"
+            self.assertNotIn("--headless=new", br.Browser(self.home / "p4", executable=exe)._build_command())
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
 
     def test_page_helpers_use_data_testid_selectors(self) -> None:
         source = Path(br.__file__).read_text(encoding="utf-8")

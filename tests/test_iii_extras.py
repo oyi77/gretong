@@ -243,7 +243,11 @@ class LoggingTests(_EnvCase):
     def tearDown(self) -> None:
         logger = relay_module._FILE_LOGGER
         if logger is not None:
+            # Only remove relay's file handler; pytest may have attached its
+            # own LogCaptureHandler to this non-propagating logger.
             for handler in list(logger.handlers):
+                if not isinstance(handler, logging.handlers.RotatingFileHandler):
+                    continue
                 try:
                     handler.flush()
                     handler.close()
@@ -270,9 +274,13 @@ class LoggingTests(_EnvCase):
         path = self.home / "logs" / "relay.log"
         self.assertTrue(path.is_file())
         self.assertIn("hello-relay-file-log", path.read_text(encoding="utf-8"))
-        # Calling setup again is idempotent (no duplicate handlers).
+        # Calling setup again is idempotent (no duplicate file handlers).
         relay_module.setup_file_logging()
-        self.assertEqual(len(logger.handlers), 1)
+        rotating = [
+            h for h in logger.handlers
+            if isinstance(h, logging.handlers.RotatingFileHandler)
+        ]
+        self.assertEqual(len(rotating), 1)
 
     def test_rotating_handler_survives_locked_log_rename(self) -> None:
         # Two relay processes can share logs/relay.log; on Windows the rename
@@ -282,7 +290,10 @@ class LoggingTests(_EnvCase):
         relay_module.log("before-lock-rename")
         logger = relay_module._FILE_LOGGER
         assert logger is not None
-        handler = logger.handlers[0]
+        handler = next(
+            h for h in logger.handlers
+            if isinstance(h, logging.handlers.RotatingFileHandler)
+        )
         handler.flush()
         path = self.home / "logs" / "relay.log"
         self.assertGreater(path.stat().st_size, 0)

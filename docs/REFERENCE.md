@@ -66,12 +66,14 @@ The **farmer** (`src/gretong/farmer.py`) runs in the background while the
 gateway is up and the pool has fewer healthy accounts than the target (4):
 
 1. Probe an exit route from `GRETONG_PROXIES`, `proxies.txt`, WARP wireproxy
-   SOCKS5 slots or direct.  Each route is probed against a list of public IP
-   endpoints (`api.ipify.org`, `api64.ipify.org`, `ifconfig.me/ip`,
+   SOCKS5 slots, or direct; if direct is cooling/burned, fall back to the live
+   local exits published by the egress supervisor in `egress/state.json`
+   (Tor/usque).  Each route is probed against a list of public IP endpoints
+   (`api.ipify.org`, `api64.ipify.org`, `ifconfig.me/ip`,
    `checkip.amazonaws.com`, `ipv4.icanhazip.com`; override with
    `GRETONG_PROBE_URLS`).  A failed probe only parks the non-direct route for a
-   cooldown; the direct connection is never parked.  When every non-direct
-   route is cooling, the rotate script (`warp/rotate.ps1` or
+   cooldown; the direct connection is never parked by a probe.  When every
+   non-direct route is cooling, the rotate script (`warp/rotate.ps1` or
    `GRETONG_ROTATE_SCRIPT`) is run for the route's port and the parked entry is
    cleared before retrying.
 2. Open a disposable mailbox.  Providers are tried in order
@@ -87,8 +89,10 @@ gateway is up and the pool has fewer healthy accounts than the target (4):
    Chrome is always killed as a process tree.
 4. Drive the Cloudflare dashboard sign-up page over CDP with trusted input:
    `Input.insertText` for the form, trusted mouse events for the Turnstile
-   widget and submit button.  A sign-up refusal (`429`/error body) burns the
-   acting route/network for the cooldown window.
+   widget and submit button.  A sign-up refusal (`429`/error body) cools the
+   acting proxied route/network for the cooldown window; direct's cooldown is
+   capped by `GRETONG_FARM_LIMIT_WAIT` so the next retry is not stranded without
+   a route when proxies are down.
 5. Open the Cloudflare verification e-mail, follow the verification link when
    present, and call `PUT /api/v4/user/email-verification` with the token.
    The result is confirmed with `GET /api/v4/user` (`email_verified`); if the

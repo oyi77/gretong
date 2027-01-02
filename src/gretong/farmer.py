@@ -33,7 +33,7 @@ from urllib.parse import parse_qs, urlsplit
 from . import browser as br
 from .catalog import Catalog
 from .config import Config, diag_log
-from .egress import BurnStore, Egress, Route, route_summary
+from .egress import ROUTE_COOLDOWN_S, BurnStore, Egress, Route, route_summary
 from .mailbox import MailboxError, MailboxNoMail, MailRouter, MailStore
 from .paths import ensure_home, home_dir, store_dir
 from .redact import mask_email
@@ -356,7 +356,18 @@ class Farmer:
 
     def _burn_signup_route(self, route: Route, reason: str) -> None:
         """Cool a route that Cloudflare refused; burn its network if proxied."""
-        self.egress.burn_store.burn_route(route, f"signup refused: {reason}", burn_network=not route.is_direct)
+        seconds = ROUTE_COOLDOWN_S
+        if route.is_direct:
+            # Direct is the fallback when every proxy is dead.  Cooling it
+            # longer than the farmer's own retry wait makes the next cycle
+            # abort immediately with "no exit route answered a probe".
+            seconds = min(ROUTE_COOLDOWN_S, max(0.0, LIMIT_WAIT_S))
+        self.egress.burn_store.burn_route(
+            route,
+            f"signup refused: {reason}",
+            seconds=seconds,
+            burn_network=not route.is_direct,
+        )
         _evt("evt-farm-burn", route=route.label)
 
     async def _inline_error(self, page: br.Page) -> str:

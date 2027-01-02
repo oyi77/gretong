@@ -6,7 +6,10 @@ Routes come from, in order:
 2. ``{GRETONG_HOME}/proxies.txt`` (one proxy URL per line, ``#`` comments)
 3. WARP wireproxy SOCKS5 slots under ``{GRETONG_HOME}/warp`` (``*.conf`` with
    a ``[socks5] BindAddress`` entry, typically ``127.0.0.1:25344`` ...)
-4. the direct connection, always last.
+4. the direct connection
+5. live local exits published by the egress supervisor in
+   ``{GRETONG_HOME}/egress/state.json`` (Tor and usque), consulted only when
+   direct is cooling or burned.
 
 A route that fails an egress probe (``https://api.ipify.org`` with fallbacks)
 is parked for a cooldown window; the direct connection is never parked for a
@@ -380,6 +383,21 @@ class Egress:
         routes.extend(_warp_routes())
         unique = _dedupe_routes(routes)
         unique.append(Route())
+        # Keep direct ahead of the supervisor's Tor/usque exits: direct is the
+        # proven sign-up path while it is usable, and those exits are only
+        # fallbacks once direct is cooled/burned and stale proxies/WARP are dead.
+        try:
+            from .egress_supervisor import managed_exit_urls
+
+            managed = [parse_proxy(url) for url in managed_exit_urls() if url]
+        except Exception:
+            managed = []
+        seen = {route.endpoint for route in unique if not route.is_direct}
+        for route in managed:
+            if route.is_direct or route.endpoint in seen:
+                continue
+            seen.add(route.endpoint)
+            unique.append(route)
         return unique
 
     def available_routes(self) -> list[Route]:

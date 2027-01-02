@@ -117,6 +117,50 @@ class EgressFixTests(BaseCase):
         self.assertEqual(py[0], sys.executable)
         self.assertEqual(py[-1], "57476")
 
+    def test_load_routes_merges_live_supervisor_exits(self) -> None:
+        egress_dir = self.home / "egress"
+        egress_dir.mkdir(parents=True, exist_ok=True)
+        (egress_dir / "state.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "urls": [
+                        "socks5h://127.0.0.1:9150",
+                        "http://127.0.0.1:41000",
+                        "http://127.0.0.1:41000",
+                        "",
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        routes = Egress().load_routes()
+        urls = [r.url for r in routes if not r.is_direct]
+        self.assertIn("socks5://127.0.0.1:9150", urls)
+        self.assertIn("http://127.0.0.1:41000", urls)
+        self.assertEqual(urls.count("http://127.0.0.1:41000"), 1)
+        # Direct stays ahead of supervisor exits so the proven direct path is
+        # used while available; the managed exits are only fallbacks.
+        direct_index = next(i for i, r in enumerate(routes) if r.is_direct)
+        for url in ("socks5://127.0.0.1:9150", "http://127.0.0.1:41000"):
+            self.assertGreater(next(i for i, r in enumerate(routes) if r.url == url), direct_index)
+
+    def test_direct_signup_cooling_is_capped_by_retry_wait(self) -> None:
+        egress = Egress()
+        before = time.time()
+        fm.Farmer._burn_signup_route(SimpleNamespace(egress=egress), Route(), "429 code 1111 refused")
+        data = egress.burn_store.load()
+        entry = data["routes"]["direct"]
+        self.assertGreater(entry["until"], before)
+        self.assertLessEqual(entry["until"] - before, min(fm.ROUTE_COOLDOWN_S, fm.LIMIT_WAIT_S) + 1.0)
+        self.assertEqual(data["networks"], {})
+        proxied = parse_proxy("http://127.0.0.1:9")
+        proxied.ip = "203.0.113.9"
+        fm.Farmer._burn_signup_route(SimpleNamespace(egress=egress), proxied, "429 code 1111 refused")
+        data = egress.burn_store.load()
+        self.assertIn(proxied.label, data["routes"])
+        self.assertIn(proxied.ip, data["networks"])
+
 
 class EgressAsyncTests(HomeMixin, unittest.IsolatedAsyncioTestCase):
     async def test_probe_falls_back_across_urls(self) -> None:
